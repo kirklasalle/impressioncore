@@ -1,6 +1,7 @@
 # ImpressionCore — SAP Status Audit & Continuation Brief
 
-**Date:** July 18, 2026 | **Auditor:** Antigravity (Claude Opus 4.6)  
+**Date:** July 18-19, 2026 | **Auditor:** Antigravity (Claude Opus 4.6)  
+**Last Updated:** July 19, 2026 00:50 UTC  
 **For:** Kirk LaSalle | **Focus:** ImpressionCore Builder + Roadmap Continuation
 
 ---
@@ -16,7 +17,14 @@ ImpressionCore is at a **pivotal execution inflection point**. The architecture 
 - ✅ Execution Appendix 2026-2027 established as canonical backlog
 - ✅ Documentation canonicalization plan + mirror sync governance enacted
 
-**Overall Project Completion: ~55%** — The path forward is execution, not more architecture.
+**July 19 Session Progress:**
+- ✅ **WS1**: Offering manifest schema validator created (`src/core/config/offering_manifest.py`)
+- ✅ **WS1+WS5**: 43 new tests added for offering presets + manifest validation — all passing
+- ✅ **WS5**: Coverage gate ratcheted **9% → 10%** — **M1 quality gate target achieved** (649+ tests)
+- ✅ **WS6**: Constant-time `hmac.compare_digest` API key comparison in text generation API
+- ✅ Prior session committed (`961da5d`) and pushed to GitHub
+
+**Overall Project Completion: ~57%** — Progressing through M1 execution.
 
 ---
 
@@ -29,8 +37,8 @@ ImpressionCore is at a **pivotal execution inflection point**. The architecture 
 | **Builder System** | 🟡 Active | ~55% | Flask server + preset wiring done; simulation paths remain |
 | **Runtime System** | 🟡 Working | ~50% | FastAPI + Vite/React; Ollama-dependent (native path needed) |
 | **MCP Ecosystem** | 🟢 Strong | ~90% | All 7 servers present and operational |
-| **Testing** | 🟠 Growing | ~15% | 59+ tests added, gate at 9%, target 10% then 20% |
-| **Security** | 🟡 Partial | ~60% | Auth exists; constant-time checks + path cleanup needed |
+| **Testing** | 🟡 Growing | ~18% | 649+ tests, gate at 10% ✅, target 20% next |
+| **Security** | 🟡 Hardening | ~65% | Constant-time key checks ✅; path cleanup in progress |
 | **Code Quality** | 🟠 Improving | ~30% | Empty files cleaned; monolith decomposition still needed |
 | **Documentation** | 🟢 Strong | ~80% | 1,618+ files; canonicalization governance now active |
 | **Deployment** | 🔴 Minimal | ~15% | Launch scripts exist; Docker/CI/CD not done |
@@ -76,9 +84,9 @@ Per [EXECUTION_APPENDIX_2026_2027.md](file:///d:/Projects/impressioncore/docs/pr
 | Task | Status | Priority |
 |------|--------|----------|
 | Replace path-heuristic offering mapping with explicit metadata manifests | 🟡 Started (presets.py centralized) | 🔴 M1 |
-| Add offering manifest schema validation at startup | ❌ Not started | 🔴 M1 |
+| Add offering manifest schema validation at startup | ✅ **Done** (`offering_manifest.py`) | 🟢 M1 |
 | Add offering registry endpoint for dashboard/runtime | 🟡 Partial (builder route exists) | 🟡 M1 |
-| Regression tests for preset loading/discovery | ❌ Not started | 🟡 M1 |
+| Regression tests for preset loading/discovery | ✅ **Done** (43 tests passing) | 🟢 M1 |
 | Migration script for older model dirs | ❌ Not started | 🟠 M1 |
 
 ### WS3 — Builder System Hardening
@@ -93,7 +101,7 @@ Per [EXECUTION_APPENDIX_2026_2027.md](file:///d:/Projects/impressioncore/docs/pr
 ### WS6 — Security Quick Wins
 | Task | Status | Priority |
 |------|--------|----------|
-| Constant-time API key comparisons | ❌ Not started | 🔴 M1 |
+| Constant-time API key comparisons | ✅ **Done** (`text_generation/api.py`) | 🟢 M1 |
 | Secret scanning + environment hygiene | ❌ Not started | 🟡 M1 |
 | Remove hardcoded absolute paths | 🟡 Partial (interfaces cleaned) | 🟡 M1 |
 | Log rotation + retention defaults | ❌ Not started | 🟠 M1 |
@@ -102,7 +110,7 @@ Per [EXECUTION_APPENDIX_2026_2027.md](file:///d:/Projects/impressioncore/docs/pr
 ### WS5 — Quality Gate Uplift
 | Task | Status | Priority |
 |------|--------|----------|
-| Coverage gate → 10% on priority packages | 🟡 At 9%, close | 🔴 M1 |
+| Coverage gate → 10% on priority packages | ✅ **Done** (10% gate, 649+ tests) | 🟢 M1 |
 | Archive/delete empty/stub files in active paths | ✅ Done (src/ clean) | ✅ M1 |
 | Consolidate entrypoint ambiguity | 🟡 Identified | 🟡 M1 |
 
