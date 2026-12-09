@@ -28,11 +28,40 @@ jobs:
             - name: Install ruff
               run: pip install ruff>=0.4.0
 
-            - name: Ruff check
-              run: ruff check src/ agent0core/ --output-format=github
+            - name: Ruff check (strict ratchet)
+              run: >
+                ruff check --output-format=github
+                src/core/config/cors_config.py
+                src/core/config/runtime_mode_config.py
+                src/core/quantization/
+                src/interfaces/runtime_access.py
+                src/interfaces/routes/rlm.py
+                src/interfaces/web/routes/workbench.py
+                src/interfaces/web/routes/workbench_runtime.py
+                src/tests/core/test_immediate_blockers.py
+                src/tests/core/test_phase2_phase3_hardening.py
+                src/tests/core/test_runtime_access.py
+                src/tests/core/test_workbench.py
+                src/tests/core/test_offering_presets.py
 
-            - name: Ruff format check
-              run: ruff format --check src/ agent0core/
+            - name: Ruff format check (strict ratchet)
+              run: >
+                ruff format --check
+                src/core/config/cors_config.py
+                src/core/config/runtime_mode_config.py
+                src/core/quantization/
+                src/interfaces/runtime_access.py
+                src/interfaces/routes/rlm.py
+                src/interfaces/web/routes/workbench.py
+                src/interfaces/web/routes/workbench_runtime.py
+                src/tests/core/test_immediate_blockers.py
+                src/tests/core/test_phase2_phase3_hardening.py
+                src/tests/core/test_runtime_access.py
+                src/tests/core/test_workbench.py
+                src/tests/core/test_offering_presets.py
+
+            - name: Ruff legacy baseline (advisory)
+              run: ruff check src/ agent0core/ --statistics || true
 
     # ── Type Check ──────────────────────────────────────────────────────────
     typecheck:

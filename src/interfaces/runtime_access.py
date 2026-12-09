@@ -9,10 +9,18 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 logger = logging.getLogger(__name__)
-PUBLIC_PATHS = frozenset({
-    "/", "/docs", "/docs/oauth2-redirect", "/openapi.json", "/favicon.ico",
-    "/health/live", "/health/ready", "/system_monitor.html",
-})
+PUBLIC_PATHS = frozenset(
+    {
+        "/",
+        "/docs",
+        "/docs/oauth2-redirect",
+        "/openapi.json",
+        "/favicon.ico",
+        "/health/live",
+        "/health/ready",
+        "/system_monitor.html",
+    }
+)
 
 
 class RuntimeAccessMiddleware:
@@ -27,9 +35,7 @@ class RuntimeAccessMiddleware:
             await self.app(scope, receive, send)
             return
         path = scope["path"]
-        if scope["type"] == "http" and (
-            path in PUBLIC_PATHS or scope.get("method") == "OPTIONS"
-        ):
+        if scope["type"] == "http" and (path in PUBLIC_PATHS or scope.get("method") == "OPTIONS"):
             await self.app(scope, receive, send)
             return
         expected = self.key_provider()
@@ -43,6 +49,7 @@ class RuntimeAccessMiddleware:
         status = 401 if expected else 503
         detail = (
             "Invalid or missing runtime credentials"
-            if expected else "Runtime authentication is not configured; use the local stack launcher"
+            if expected
+            else "Runtime authentication is not configured; use the local stack launcher"
         )
         await JSONResponse({"detail": detail}, status_code=status)(scope, receive, send)

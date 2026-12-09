@@ -1,5 +1,6 @@
 """Local, project-scoped contracts for the ImpressionCore engineering workbench."""
 
+import contextlib
 import hashlib
 import io
 import json
@@ -29,20 +30,32 @@ _STOP = threading.Event()
 MAX_DATA_BYTES = 8 * 1024 * 1024
 MAX_RECORDS = 4096
 NATIVE_TEMPLATE = {
-    "embed_dim": 224, "num_heads": 8, "num_layers": 12, "vocab_size": 16384,
-    "num_experts": 4, "expert_dim": 320, "experts_per_token": 2,
-    "image_embed_dim": 224, "audio_embed_dim": 224, "phoneme_vocab_size": 256,
-    "dropout": 0.1, "max_seq_length": 2048, "use_gradient_checkpointing": True,
-    "use_mhc": True, "mhc_iterations": 20, "b3_ultra": False,
+    "embed_dim": 224,
+    "num_heads": 8,
+    "num_layers": 12,
+    "vocab_size": 16384,
+    "num_experts": 4,
+    "expert_dim": 320,
+    "experts_per_token": 2,
+    "image_embed_dim": 224,
+    "audio_embed_dim": 224,
+    "phoneme_vocab_size": 256,
+    "dropout": 0.1,
+    "max_seq_length": 2048,
+    "use_gradient_checkpointing": True,
+    "use_mhc": True,
+    "mhc_iterations": 20,
+    "b3_ultra": False,
 }
 ARCHITECTURE = {
-    "id": "impressioncore_b3", "name": "Native ImpressionCore B3",
+    "id": "impressioncore_b3",
+    "name": "Native ImpressionCore B3",
     "source": "src/core/models/impressioncore_b3_architecture.py",
     "objective": "prefix_next_token",
     "detail": "Text research adapter: each record contributes one bounded prefix and its next-token target; "
-              "there is no all-position loss or GPT-2 substitution. "
-              "The native expert router attends across a prefix; this is not all-position causal LM training. "
-              "The research template comes from train_b3_39m.py; its parameter count is measured at execution, not inferred from its name.",
+    "there is no all-position loss or GPT-2 substitution. "
+    "The native expert router attends across a prefix; this is not all-position causal LM training. "
+    "The research template comes from train_b3_39m.py; its parameter count is measured at execution, not inferred from its name.",
 }
 
 
@@ -73,16 +86,64 @@ def offering_execution_map():
 def offering_execution(offering_id):
     """Return execution truth for a reference offering, if one was selected."""
     return offering_execution_map().get(offering_id) if offering_id else None
+
+
 CAPABILITIES = [
-    {"id": "projects", "name": "Named local projects", "status": "available", "detail": "Revision-checked save, import and configuration export."},
-    {"id": "native", "name": "Native B3 text experiments", "status": "available", "detail": "Bounded, local-only prefix/next-token training; strict workbench checkpoint fine-tuning."},
-    {"id": "evaluation", "name": "Held-out evaluation", "status": "available", "detail": "Token-weighted prefix prediction cross-entropy and perplexity; no demo scores."},
-    {"id": "inference", "name": "Checkpoint inference", "status": "available", "detail": "Explicit local native checkpoint loading and bounded generation."},
-    {"id": "export", "name": "Reproducible artifact bundle", "status": "available", "detail": "Native checkpoint, tokenizer, hashes, configuration and run provenance."},
-    {"id": "resume", "name": "Exact optimizer resume / pause", "status": "unavailable", "detail": "Fine-tuning starts a new optimizer. Stop is cooperative; no false resume or pause."},
-    {"id": "multimodal", "name": "Multimodal / cognitive experiments", "status": "research", "detail": "Native architecture retains multimodal modules; this adapter trains text only. No unverified module toggles."},
-    {"id": "tokenizer_training", "name": "Tokenizer training", "status": "unavailable", "detail": "Use an existing local tokenizer.json. Legacy tokenizer training is simulated; not exposed as execution."},
-    {"id": "legacy", "name": "Legacy tools", "status": "legacy", "detail": "Existing pages remain accessible; they are not project-scoped and may contain experimental operations.", "route": "/documentation"},
+    {
+        "id": "projects",
+        "name": "Named local projects",
+        "status": "available",
+        "detail": "Revision-checked save, import and configuration export.",
+    },
+    {
+        "id": "native",
+        "name": "Native B3 text experiments",
+        "status": "available",
+        "detail": "Bounded, local-only prefix/next-token training; strict workbench checkpoint fine-tuning.",
+    },
+    {
+        "id": "evaluation",
+        "name": "Held-out evaluation",
+        "status": "available",
+        "detail": "Token-weighted prefix prediction cross-entropy and perplexity; no demo scores.",
+    },
+    {
+        "id": "inference",
+        "name": "Checkpoint inference",
+        "status": "available",
+        "detail": "Explicit local native checkpoint loading and bounded generation.",
+    },
+    {
+        "id": "export",
+        "name": "Reproducible artifact bundle",
+        "status": "available",
+        "detail": "Native checkpoint, tokenizer, hashes, configuration and run provenance.",
+    },
+    {
+        "id": "resume",
+        "name": "Exact optimizer resume / pause",
+        "status": "unavailable",
+        "detail": "Fine-tuning starts a new optimizer. Stop is cooperative; no false resume or pause.",
+    },
+    {
+        "id": "multimodal",
+        "name": "Multimodal / cognitive experiments",
+        "status": "research",
+        "detail": "Native architecture retains multimodal modules; this adapter trains text only. No unverified module toggles.",
+    },
+    {
+        "id": "tokenizer_training",
+        "name": "Tokenizer training",
+        "status": "unavailable",
+        "detail": "Use an existing local tokenizer.json. Legacy tokenizer training is simulated; not exposed as execution.",
+    },
+    {
+        "id": "legacy",
+        "name": "Legacy tools",
+        "status": "legacy",
+        "detail": "Existing pages remain accessible; they are not project-scoped and may contain experimental operations.",
+        "route": "/documentation",
+    },
 ]
 
 
@@ -154,10 +215,14 @@ def run_get(project_id, run_id):
     with _STORE_LOCK:
         value = read_json(run_dir(project_id, run_id) / "run.json")
         with _ACTIVE_LOCK:
-            active = _ACTIVE == (project_id, run_id)
+            active = (project_id, run_id) == _ACTIVE
             stopping = active and _STOP.is_set()
         if value["state"] in ("queued", "running", "stopping") and not active:
-            value.update(state="interrupted", error="Server restarted or job owner is unavailable. No automatic resume was attempted.", updated_at=now())
+            value.update(
+                state="interrupted",
+                error="Server restarted or job owner is unavailable. No automatic resume was attempted.",
+                updated_at=now(),
+            )
             atomic_json(run_dir(project_id, run_id) / "run.json", value)
         elif stopping and value["state"] in ("queued", "running"):
             value["state"] = "stopping"
@@ -170,10 +235,15 @@ def project_summary(value):
 
 def project_list():
     directory = root("projects")
-    return sorted(
-        [project_summary(read_json(path)) for path in directory.glob("*.json")],
-        key=lambda item: item["updated_at"], reverse=True,
-    ) if directory.exists() else []
+    return (
+        sorted(
+            [project_summary(read_json(path)) for path in directory.glob("*.json")],
+            key=lambda item: item["updated_at"],
+            reverse=True,
+        )
+        if directory.exists()
+        else []
+    )
 
 
 def validate_project(value):
@@ -194,9 +264,7 @@ def validate_project(value):
     if not isinstance(value.get("notes", ""), str) or len(value.get("notes", "")) > 20000:
         raise WorkbenchError("Notes must be text of at most 20,000 characters.")
     if value.get("objective", ARCHITECTURE["objective"]) != ARCHITECTURE["objective"]:
-        raise WorkbenchError(
-            f"Unsupported objective. The native adapter supports only {ARCHITECTURE['objective']}."
-        )
+        raise WorkbenchError(f"Unsupported objective. The native adapter supports only {ARCHITECTURE['objective']}.")
     dataset = value["dataset"]
     if dataset.get("format") not in ("text", "jsonl"):
         raise WorkbenchError("Dataset format must be text or jsonl.")
@@ -209,8 +277,12 @@ def validate_project(value):
         raise WorkbenchError("Tokenizer path must be a string.")
     training = value["training"]
     for key, lower, upper in (
-        ("epochs", 1, 100), ("batchSize", 1, 1), ("gradAccumSteps", 1, 128),
-        ("maxSteps", 1, 100000), ("sequenceLength", 2, 2048), ("seed", 0, 2147483647),
+        ("epochs", 1, 100),
+        ("batchSize", 1, 1),
+        ("gradAccumSteps", 1, 128),
+        ("maxSteps", 1, 100000),
+        ("sequenceLength", 2, 2048),
+        ("seed", 0, 2147483647),
     ):
         if type(training.get(key)) is not int or not lower <= training[key] <= upper:
             raise WorkbenchError(f"{key} must be an integer {lower}-{upper}.")
@@ -231,11 +303,18 @@ def validate_project(value):
         if native["b3_ultra"]:
             raise WorkbenchError("B3 Ultra execution is not validated by this text adapter.")
         for key, lower, upper in (
-            ("embed_dim", 8, 4096), ("num_heads", 1, 128), ("num_layers", 1, 32),
-            ("vocab_size", 4, 256000), ("num_experts", 1, 64), ("expert_dim", 8, 16384),
-            ("experts_per_token", 1, 64), ("image_embed_dim", 8, 4096),
-            ("audio_embed_dim", 8, 4096), ("phoneme_vocab_size", 4, 4096),
-            ("max_seq_length", 2, 32768), ("mhc_iterations", 1, 100),
+            ("embed_dim", 8, 4096),
+            ("num_heads", 1, 128),
+            ("num_layers", 1, 32),
+            ("vocab_size", 4, 256000),
+            ("num_experts", 1, 64),
+            ("expert_dim", 8, 16384),
+            ("experts_per_token", 1, 64),
+            ("image_embed_dim", 8, 4096),
+            ("audio_embed_dim", 8, 4096),
+            ("phoneme_vocab_size", 4, 4096),
+            ("max_seq_length", 2, 32768),
+            ("mhc_iterations", 1, 100),
         ):
             if type(native[key]) is not int or not lower <= native[key] <= upper:
                 raise WorkbenchError(f"Native {key} must be an integer {lower}-{upper}.")
@@ -262,10 +341,8 @@ def _allowed_local_roots():
     for extra in current_app.config.get("WORKBENCH_ALLOWED_ROOTS", ()):
         roots.append(Path(extra).expanduser().resolve())
     if current_app.config.get("TESTING"):
-        try:
+        with contextlib.suppress(RuntimeError):
             roots.append(get_temp_dir())
-        except RuntimeError:
-            pass
         for env_var in ("PYTEST_DEBUG_TEMPROOT", "TEMP", "TMP", "TMPDIR"):
             if os.environ.get(env_var):
                 roots.append(Path(os.environ[env_var]).resolve())
@@ -284,7 +361,9 @@ def bounded_file(path, maximum=MAX_DATA_BYTES):
     with candidate.open("rb") as source:
         data = source.read(maximum + 1)
     if len(data) > maximum:
-        raise WorkbenchError(f"File exceeds the {maximum // (1024 * 1024)} MiB workbench limit. Prepare a bounded dataset shard.")
+        raise WorkbenchError(
+            f"File exceeds the {maximum // (1024 * 1024)} MiB workbench limit. Prepare a bounded dataset shard."
+        )
     return data
 
 
@@ -315,12 +394,18 @@ def load_dataset(project, validation=False):
             raise WorkbenchError(f"Dataset exceeds {MAX_RECORDS} records. Prepare an explicit shard.")
     if not samples:
         raise WorkbenchError("Dataset contains no non-empty text records.")
-    return samples, {"samples": len(samples), "bytes": len(raw), "preview": [line[:300] for line in samples[:3]], "sha256": hashlib.sha256(raw).hexdigest()}
+    return samples, {
+        "samples": len(samples),
+        "bytes": len(raw),
+        "preview": [line[:300] for line in samples[:3]],
+        "sha256": hashlib.sha256(raw).hexdigest(),
+    }
 
 
 def tokenizer_load(project):
     """Load only the selected local tokenizer JSON, never model weights."""
     from tokenizers import Tokenizer
+
     raw = bounded_file(project["tokenizer"]["path"], 32 * 1024 * 1024)
     try:
         tokenizer = Tokenizer.from_str(raw.decode("utf-8"))
@@ -335,29 +420,48 @@ def parameter_bound(native):
     """Conservative native-module bound, not a measured model parameter count."""
     d, v, layers = native["embed_dim"], native["vocab_size"], native["num_layers"]
     # Includes unused multimodal/diffusion parameters, expert projections and routing.
-    return int(4 * d * v + 2_000_000 + 32 * d * d + layers * (
-        128 * d * d + 8 * native["num_experts"] * d * native["expert_dim"] + 2048 * d
-    ))
+    return int(
+        4 * d * v
+        + 2_000_000
+        + 32 * d * d
+        + layers * (128 * d * d + 8 * native["num_experts"] * d * native["expert_dim"] + 2048 * d)
+    )
 
 
 def telemetry():
     """Report measured system/process metrics with explicit availability errors."""
-    result = {"device": "cpu", "gpu_name": None, "vram_total_gb": None,
-              "vram_allocated_gb": None, "cpu_percent": None, "ram_available_gb": None,
-              "vram_free_gb": None, "sampled_at": now(), "errors": []}
+    result = {
+        "device": "cpu",
+        "gpu_name": None,
+        "vram_total_gb": None,
+        "vram_allocated_gb": None,
+        "cpu_percent": None,
+        "ram_available_gb": None,
+        "vram_free_gb": None,
+        "sampled_at": now(),
+        "errors": [],
+    }
     try:
         import psutil
-        result.update(cpu_percent=psutil.cpu_percent(interval=None), ram_available_gb=round(psutil.virtual_memory().available / 1024**3, 2))
+
+        result.update(
+            cpu_percent=psutil.cpu_percent(interval=None),
+            ram_available_gb=round(psutil.virtual_memory().available / 1024**3, 2),
+        )
     except (ImportError, OSError) as exc:
         logger.warning("System telemetry unavailable: %s", exc)
         result["errors"].append("System telemetry unavailable.")
     try:
         import torch
+
         if torch.cuda.is_available():
-            result.update(device="cuda", gpu_name=torch.cuda.get_device_name(0),
-                          vram_total_gb=round(torch.cuda.get_device_properties(0).total_memory / 1024**3, 2),
-                          vram_allocated_gb=round(torch.cuda.memory_allocated(0) / 1024**3, 2),
-                          vram_free_gb=round(torch.cuda.mem_get_info(0)[0] / 1024**3, 2))
+            result.update(
+                device="cuda",
+                gpu_name=torch.cuda.get_device_name(0),
+                vram_total_gb=round(torch.cuda.get_device_properties(0).total_memory / 1024**3, 2),
+                vram_allocated_gb=round(torch.cuda.memory_allocated(0) / 1024**3, 2),
+                vram_free_gb=round(torch.cuda.mem_get_info(0)[0] / 1024**3, 2),
+            )
     except (ImportError, RuntimeError) as exc:
         logger.warning("GPU telemetry unavailable: %s", exc)
         result["errors"].append("GPU telemetry unavailable.")
@@ -369,8 +473,12 @@ def preflight(project):
     validate_project(project)
     checks = []
     result = {
-        "success": True, "ready": False, "checks": checks,
-        "dataset": None, "tokenizer": None, "estimate": None,
+        "success": True,
+        "ready": False,
+        "checks": checks,
+        "dataset": None,
+        "tokenizer": None,
+        "estimate": None,
         "objective": project.get("objective", ARCHITECTURE["objective"]),
         "offering_execution": offering_execution(project.get("offering")),
     }
@@ -411,35 +519,76 @@ def preflight(project):
         bound = parameter_bound(native)
         sequence = project["training"]["sequenceLength"]
         memory_gb = (
-            bound * 20 + sequence * native["embed_dim"] * native["num_layers"] * 128
+            bound * 20
+            + sequence * native["embed_dim"] * native["num_layers"] * 128
             + 16 * native["num_layers"] * native["num_heads"] * sequence**2
         ) / 1024**3
-        result["estimate"] = {"parameters_upper_bound": bound, "training_memory_gb": round(memory_gb, 2), "kind": "conservative bound; not a fit guarantee"}
+        result["estimate"] = {
+            "parameters_upper_bound": bound,
+            "training_memory_gb": round(memory_gb, 2),
+            "kind": "conservative bound; not a fit guarantee",
+        }
         hardware = telemetry()
         available = hardware["ram_available_gb"] if project["training"]["device"] == "cpu" else hardware["vram_free_gb"]
         allowed = available is not None and memory_gb < available * 0.75
-        check("memory", "Device memory budget", "pass" if allowed else "blocked",
-              f"Conservative FP32 Adam budget {memory_gb:.2f} GiB; requested {project['training']['device']}. Measured capacity: {available}. Fit is not guaranteed.")
-        check("precision", "Execution precision", "warning", "Research adapter uses FP32 and microbatch 1. Mixed precision and quantization are not asserted.")
+        check(
+            "memory",
+            "Device memory budget",
+            "pass" if allowed else "blocked",
+            f"Conservative FP32 Adam budget {memory_gb:.2f} GiB; requested {project['training']['device']}. Measured capacity: {available}. Fit is not guaranteed.",
+        )
+        check(
+            "precision",
+            "Execution precision",
+            "warning",
+            "Research adapter uses FP32 and microbatch 1. Mixed precision and quantization are not asserted.",
+        )
     checkpoint_id = project["training"]["checkpoint_run_id"]
     if project["training"]["mode"] == "finetune":
         try:
             source = run_get(project["id"], checkpoint_id)
-            if source["state"] not in ("completed", "stopped") or not source.get("checkpoint") or source["configuration"]["native_config"] != native:
-                raise WorkbenchError("Choose a completed/stopped workbench checkpoint with exactly matching native configuration.")
+            if (
+                source["state"] not in ("completed", "stopped")
+                or not source.get("checkpoint")
+                or source["configuration"]["native_config"] != native
+            ):
+                raise WorkbenchError(
+                    "Choose a completed/stopped workbench checkpoint with exactly matching native configuration."
+                )
             if not result["tokenizer"] or source["tokenizer"]["sha256"] != result["tokenizer"]["sha256"]:
                 raise WorkbenchError("Fine-tuning tokenizer hash does not match the checkpoint.")
-            check("checkpoint", "Fine-tuning source", "pass", "Same-project native checkpoint and exact tokenizer identity.")
+            check(
+                "checkpoint",
+                "Fine-tuning source",
+                "pass",
+                "Same-project native checkpoint and exact tokenizer identity.",
+            )
         except WorkbenchError as exc:
             check("checkpoint", "Fine-tuning source", "blocked", str(exc))
     else:
-        check("checkpoint", "Training mode", "warning", "Training from random initialization, not loading pretrained weights.")
+        check(
+            "checkpoint",
+            "Training mode",
+            "warning",
+            "Training from random initialization, not loading pretrained weights.",
+        )
     from . import builder
+
     with _ACTIVE_LOCK:
         busy = _ACTIVE is not None
-    check("execution", "Shared execution slot", "blocked" if busy or builder._training_state["running"] else "pass",
-          "Another resource operation is active." if busy or builder._training_state["running"] else "No active workbench operation or legacy Builder training.")
-    fingerprint = hashlib.sha256(json.dumps({"project": project, "dataset": result["dataset"], "tokenizer": result["tokenizer"]}, sort_keys=True).encode()).hexdigest()
+    check(
+        "execution",
+        "Shared execution slot",
+        "blocked" if busy or builder._training_state["running"] else "pass",
+        "Another resource operation is active."
+        if busy or builder._training_state["running"]
+        else "No active workbench operation or legacy Builder training.",
+    )
+    fingerprint = hashlib.sha256(
+        json.dumps(
+            {"project": project, "dataset": result["dataset"], "tokenizer": result["tokenizer"]}, sort_keys=True
+        ).encode()
+    ).hexdigest()
     result.update(ready=not any(item["status"] == "blocked" for item in checks), fingerprint=fingerprint)
     return result
 
@@ -463,7 +612,9 @@ def unexpected_error(exc):
     if isinstance(exc, HTTPException):
         return jsonify(success=False, error=exc.description), exc.code
     logger.exception("Workbench operation failed")
-    return jsonify(success=False, error="Workbench operation failed. Check server logs; existing artifacts were not replaced."), 500
+    return jsonify(
+        success=False, error="Workbench operation failed. Check server logs; existing artifacts were not replaced."
+    ), 500
 
 
 def payload():
@@ -476,14 +627,22 @@ def payload():
 @workbench_bp.get("/bootstrap")
 def bootstrap():
     from . import builder
-    return jsonify(success=True, presets=list(get_builder_offering_presets().values()),
-                   selected_offering=builder._load_walkthrough_progress().get("selected_offering"),
-                   current_model=dict(builder._model_definition), current_training=dict(builder._training_config),
-                   capabilities=CAPABILITIES, native_template=NATIVE_TEMPLATE, architecture=ARCHITECTURE,
-                   offering_execution=offering_execution_map(),
-                   projects=project_list(), telemetry=telemetry(),
-                   legacy_training={"running": builder._training_state["running"]},
-                   storage={"projects": str(root("projects")), "artifacts": str(root("artifacts"))})
+
+    return jsonify(
+        success=True,
+        presets=list(get_builder_offering_presets().values()),
+        selected_offering=builder._load_walkthrough_progress().get("selected_offering"),
+        current_model=dict(builder._model_definition),
+        current_training=dict(builder._training_config),
+        capabilities=CAPABILITIES,
+        native_template=NATIVE_TEMPLATE,
+        architecture=ARCHITECTURE,
+        offering_execution=offering_execution_map(),
+        projects=project_list(),
+        telemetry=telemetry(),
+        legacy_training={"running": builder._training_state["running"]},
+        storage={"projects": str(root("projects")), "artifacts": str(root("artifacts"))},
+    )
 
 
 @workbench_bp.get("/telemetry")
@@ -505,15 +664,32 @@ def create_project():
         raise WorkbenchError("Unknown offering.")
     preset = presets.get(offering) or presets["b1_39m"]
     stamp = now()
-    value = {"id": uuid.uuid4().hex, "name": data.get("name"), "revision": 1,
-             "created_at": stamp, "updated_at": stamp, "offering": offering,
-             "objective": ARCHITECTURE["objective"],
-             "model": deepcopy(preset["model"]), "native_config": None,
-             "dataset": {"path": "", "format": "text", "text_field": "text", "validation_path": ""},
-             "tokenizer": {"path": ""},
-             "training": {"mode": "finetune", "checkpoint_run_id": "", "epochs": 1, "batchSize": 1,
-                          "learningRate": 2e-5, "gradAccumSteps": 8, "maxSteps": 100,
-                          "sequenceLength": 64, "seed": 42, "device": "cpu"}, "notes": ""}
+    value = {
+        "id": uuid.uuid4().hex,
+        "name": data.get("name"),
+        "revision": 1,
+        "created_at": stamp,
+        "updated_at": stamp,
+        "offering": offering,
+        "objective": ARCHITECTURE["objective"],
+        "model": deepcopy(preset["model"]),
+        "native_config": None,
+        "dataset": {"path": "", "format": "text", "text_field": "text", "validation_path": ""},
+        "tokenizer": {"path": ""},
+        "training": {
+            "mode": "finetune",
+            "checkpoint_run_id": "",
+            "epochs": 1,
+            "batchSize": 1,
+            "learningRate": 2e-5,
+            "gradAccumSteps": 8,
+            "maxSteps": 100,
+            "sequenceLength": 64,
+            "seed": 42,
+            "device": "cpu",
+        },
+        "notes": "",
+    }
     if offering:
         for key in ("epochs", "batchSize", "learningRate", "gradAccumSteps"):
             value["training"][key] = preset["training"][key]
@@ -541,8 +717,20 @@ def project_detail(project_id):
         if request.method == "PUT":
             data = payload()
             if type(data.get("revision")) is not int or data["revision"] != value["revision"]:
-                raise WorkbenchError("Project changed elsewhere. Reopen it before saving; your edits were not overwritten.", 409)
-            for key in ("name", "offering", "objective", "model", "native_config", "dataset", "tokenizer", "training", "notes"):
+                raise WorkbenchError(
+                    "Project changed elsewhere. Reopen it before saving; your edits were not overwritten.", 409
+                )
+            for key in (
+                "name",
+                "offering",
+                "objective",
+                "model",
+                "native_config",
+                "dataset",
+                "tokenizer",
+                "training",
+                "notes",
+            ):
                 if key in data:
                     value[key] = deepcopy(data[key])
             validate_project(value)
@@ -554,8 +742,12 @@ def project_detail(project_id):
 @workbench_bp.get("/projects/<project_id>/export")
 def export_project(project_id):
     value = project_get(project_id)
-    return send_file(io.BytesIO(json.dumps({"schema_version": 1, "project": value}, indent=2).encode()),
-                     mimetype="application/json", as_attachment=True, download_name=f"impressioncore-{project_id}.json")
+    return send_file(
+        io.BytesIO(json.dumps({"schema_version": 1, "project": value}, indent=2).encode()),
+        mimetype="application/json",
+        as_attachment=True,
+        download_name=f"impressioncore-{project_id}.json",
+    )
 
 
 @workbench_bp.post("/projects/<project_id>/preflight")
@@ -567,7 +759,9 @@ def project_preflight(project_id):
 def project_runs(project_id):
     project_get(project_id)
     directory = root("artifacts") / identifier(project_id)
-    values = [run_get(project_id, path.parent.name) for path in directory.glob("*/run.json")] if directory.exists() else []
+    values = (
+        [run_get(project_id, path.parent.name) for path in directory.glob("*/run.json")] if directory.exists() else []
+    )
     return jsonify(success=True, runs=sorted(values, key=lambda value: value["created_at"], reverse=True))
 
 
@@ -581,6 +775,7 @@ def reserve(project_id, run_id):
     """Share a resource exclusion flag with legacy training without starting it."""
     global _ACTIVE
     from . import builder
+
     with builder._training_lock, _ACTIVE_LOCK:
         if _ACTIVE is not None or builder._training_state["running"]:
             raise WorkbenchError("Another training or workbench operation owns the execution slot.", 409)
@@ -592,6 +787,7 @@ def reserve(project_id, run_id):
 def release():
     global _ACTIVE
     from . import builder
+
     with builder._training_lock, _ACTIVE_LOCK:
         _ACTIVE = None
         builder._workbench_busy = False
@@ -616,12 +812,25 @@ def start_run(project_id):
     configuration_digest = hashlib.sha256(
         json.dumps(native_config, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
-    value = {"id": run_id, "project_id": project_id, "state": "queued", "step": 0,
-             "total_steps": project["training"]["maxSteps"], "loss": None,
-             "learning_rate": project["training"]["learningRate"], "logs": ["Training explicitly requested; loading selected native artifacts."],
-             "error": None, "checkpoint": False, "created_at": stamp, "updated_at": stamp,
-             "configuration": configuration, "dataset": result["dataset"], "tokenizer": result["tokenizer"],
-             "fingerprint": result["fingerprint"], "objective": ARCHITECTURE["objective"]}
+    value = {
+        "id": run_id,
+        "project_id": project_id,
+        "state": "queued",
+        "step": 0,
+        "total_steps": project["training"]["maxSteps"],
+        "loss": None,
+        "learning_rate": project["training"]["learningRate"],
+        "logs": ["Training explicitly requested; loading selected native artifacts."],
+        "error": None,
+        "checkpoint": False,
+        "created_at": stamp,
+        "updated_at": stamp,
+        "configuration": configuration,
+        "dataset": result["dataset"],
+        "tokenizer": result["tokenizer"],
+        "fingerprint": result["fingerprint"],
+        "objective": ARCHITECTURE["objective"],
+    }
     value.update(
         objective=configuration["objective"],
         parameter_count=None,
@@ -642,7 +851,10 @@ def start_run(project_id):
         atomic_json(run_dir(project_id, run_id) / "run.json", value)
         application = current_app._get_current_object()
         from .workbench_runtime import train
-        thread = threading.Thread(target=train, args=(application, deepcopy(value)), daemon=True, name=f"workbench-{run_id[:8]}")
+
+        thread = threading.Thread(
+            target=train, args=(application, deepcopy(value)), daemon=True, name=f"workbench-{run_id[:8]}"
+        )
         thread.start()
     except Exception:
         release()
@@ -656,7 +868,7 @@ def stop_run(project_id, run_id):
     if value["state"] not in ("queued", "running", "stopping"):
         raise WorkbenchError("This run is no longer training.", 409)
     with _ACTIVE_LOCK:
-        if _ACTIVE != (project_id, run_id):
+        if (project_id, run_id) != _ACTIVE:
             raise WorkbenchError("This run is not active.", 409)
         _STOP.set()
     # The worker owns state persistence; do not overwrite a completing worker's run.
@@ -677,10 +889,12 @@ def artifact_operation(project_id, run_id):
     reserve(project_id, run_id)
     try:
         from .workbench_runtime import evaluate, generate
+
         if request.path.endswith("/evaluate"):
             result = evaluate(value, project)
             value["metrics"] = result
             from .workbench_runtime import persist_run
+
             persist_run(value)
         else:
             result = generate(value, data)
@@ -696,6 +910,7 @@ def export_run(project_id, run_id):
         raise WorkbenchError("This run has no completed checkpoint.")
     directory = run_dir(project_id, run_id)
     from .workbench_runtime import digest_file
+
     if digest_file(directory / "checkpoint.pt") != value.get("checkpoint_sha256"):
         raise WorkbenchError("Checkpoint hash changed; export was refused.")
     if digest_file(directory / "tokenizer.json") != value["tokenizer"]["sha256"]:
@@ -706,13 +921,15 @@ def export_run(project_id, run_id):
         if (
             not checkpoint_identity
             or checkpoint_identity.get("sha256") != value.get("checkpoint_sha256")
-            or checkpoint_identity.get("model_identity_sha256") != hashlib.sha256(
+            or checkpoint_identity.get("model_identity_sha256")
+            != hashlib.sha256(
                 json.dumps(model_identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
             ).hexdigest()
         ):
             raise WorkbenchError("Checkpoint identity metadata is incomplete or inconsistent; export was refused.")
     # Spool large bundles to disk rather than holding all weights in RAM.
     import tempfile
+
     bundle = tempfile.SpooledTemporaryFile(max_size=4 * 1024 * 1024)
     try:
         with zipfile.ZipFile(bundle, "w", compression=zipfile.ZIP_STORED) as archive:
@@ -721,20 +938,29 @@ def export_run(project_id, run_id):
             if (directory / "evaluation.json").is_file():
                 archive.write(directory / "evaluation.json", "evaluation.json")
             artifact_hashes = {
-                name: digest_file(directory / name)
-                for name in ("checkpoint.pt", "tokenizer.json", "run.json")
+                name: digest_file(directory / name) for name in ("checkpoint.pt", "tokenizer.json", "run.json")
             }
             if (directory / "evaluation.json").is_file():
                 artifact_hashes["evaluation.json"] = digest_file(directory / "evaluation.json")
-            archive.writestr("manifest.json", json.dumps({
-                "schema_version": 1,
-                "provenance_status": "measured" if model_identity and model_identity.get("status") == "measured" else "legacy_or_unmeasured",
-                "model_identity": model_identity,
-                "checkpoint_identity": checkpoint_identity,
-                "artifacts_sha256": artifact_hashes,
-            }, indent=2))
+            archive.writestr(
+                "manifest.json",
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "provenance_status": "measured"
+                        if model_identity and model_identity.get("status") == "measured"
+                        else "legacy_or_unmeasured",
+                        "model_identity": model_identity,
+                        "checkpoint_identity": checkpoint_identity,
+                        "artifacts_sha256": artifact_hashes,
+                    },
+                    indent=2,
+                ),
+            )
         bundle.seek(0)
-        response = send_file(bundle, mimetype="application/zip", as_attachment=True, download_name=f"impressioncore-run-{run_id}.zip")
+        response = send_file(
+            bundle, mimetype="application/zip", as_attachment=True, download_name=f"impressioncore-run-{run_id}.zip"
+        )
         response.call_on_close(bundle.close)
         return response
     except Exception:

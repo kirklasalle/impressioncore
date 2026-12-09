@@ -30,6 +30,7 @@ def canonical_digest(value):
 def implementation_identity():
     """Identify the exact native B3 implementation source used for execution."""
     from src.core.models import impressioncore_b3_architecture
+
     source = Path(impressioncore_b3_architecture.__file__).resolve()
     return {
         "id": workspace.ARCHITECTURE["id"],
@@ -58,6 +59,7 @@ def measured_model_identity(config, parameter_count, tokenizer_info, offering):
 def construct(config):
     """Construct the native architecture, preserving every explicit dimension."""
     from src.core.models.impressioncore_b3_architecture import B3Config, ImpressionCoreB3Model
+
     return ImpressionCoreB3Model(B3Config(**config))
 
 
@@ -65,6 +67,7 @@ def checkpoint_load(run):
     """Load a verified internal checkpoint with strict shape and tokenizer identity."""
     import torch
     from tokenizers import Tokenizer
+
     directory = workspace.run_dir(run["project_id"], run["id"])
     if digest_file(directory / "checkpoint.pt") != run.get("checkpoint_sha256"):
         raise workspace.WorkbenchError("Checkpoint hash changed; loading was refused.")
@@ -91,7 +94,9 @@ def checkpoint_load(run):
             config, parameter_count, run["tokenizer"], run["configuration"].get("offering")
         )
         if identity != expected_identity or checkpoint.get("model_identity") != identity:
-            raise workspace.WorkbenchError("Checkpoint implementation, configuration, count, or tokenizer identity does not match.")
+            raise workspace.WorkbenchError(
+                "Checkpoint implementation, configuration, count, or tokenizer identity does not match."
+            )
         if (
             not isinstance(checkpoint_identity, dict)
             or checkpoint_identity.get("schema_version") != 2
@@ -112,7 +117,7 @@ def examples(tokenizer, samples, length):
     """Hold out exactly each record's final included token as its next-token target."""
     result = []
     for text in samples:
-        ids = tokenizer.encode(text).ids[:length + 1]
+        ids = tokenizer.encode(text).ids[: length + 1]
         if len(ids) >= 2:
             result.append((ids[:-1], ids[-1]))
     if not result:
@@ -130,6 +135,7 @@ def training_batches(model, rows, settings, stop, update):
     """Optimize true accumulated microbatches; optimizer-step counts are authoritative."""
     import torch
     from torch.optim import AdamW
+
     device = next(model.parameters()).device
     optimizer = AdamW(model.parameters(), lr=settings["learningRate"])
     generator = random.Random(settings["seed"])
@@ -142,7 +148,7 @@ def training_batches(model, rows, settings, stop, update):
         for offset in range(0, len(order), settings["gradAccumSteps"]):
             if stop.is_set() or step >= total:
                 return step, total
-            group = order[offset:offset + settings["gradAccumSteps"]]
+            group = order[offset : offset + settings["gradAccumSteps"]]
             optimizer.zero_grad(set_to_none=True)
             loss_sum = 0.0
             for index in group:
@@ -159,7 +165,9 @@ def training_batches(model, rows, settings, stop, update):
                 )
                 objective = prediction_loss + output["expert_loss"]
                 if not torch.isfinite(objective):
-                    raise workspace.WorkbenchError("Non-finite training loss; experiment stopped without reporting success.")
+                    raise workspace.WorkbenchError(
+                        "Non-finite training loss; experiment stopped without reporting success."
+                    )
                 (objective / len(group)).backward()
                 loss_sum += prediction_loss.detach().item()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
@@ -174,6 +182,7 @@ def training_batches(model, rows, settings, stop, update):
 def train(application, run):
     """Execute one project snapshot and persist status, provenance, and a native checkpoint."""
     import torch
+
     model = None
     with application.app_context():
         try:
@@ -199,8 +208,15 @@ def train(application, run):
                 )
                 model.to(torch.device(settings["device"]))
                 rows = examples(tokenizer, samples, settings["sequenceLength"])
-                run.update(state="running", total_steps=min(settings["maxSteps"], settings["epochs"] * math.ceil(len(rows) / settings["gradAccumSteps"])))
-                run["logs"].append(f"Native ImpressionCore B3: {count:,} parameters; {len(rows)} prefix/target examples; FP32; {settings['device']}.")
+                run.update(
+                    state="running",
+                    total_steps=min(
+                        settings["maxSteps"], settings["epochs"] * math.ceil(len(rows) / settings["gradAccumSteps"])
+                    ),
+                )
+                run["logs"].append(
+                    f"Native ImpressionCore B3: {count:,} parameters; {len(rows)} prefix/target examples; FP32; {settings['device']}."
+                )
                 persist_run(run)
 
                 def update(step, total, loss, epoch):
@@ -220,12 +236,17 @@ def train(application, run):
             (directory / "tokenizer.json").write_bytes(original)
             temporary = directory / "checkpoint.pt.tmp"
             try:
-                torch.save({
-                    "schema_version": 2, "native_config": deepcopy(project["native_config"]),
-                    "model_state_dict": {key: value.detach().cpu() for key, value in model.state_dict().items()},
-                    "optimizer_steps": run["step"], "objective": run["objective"],
-                    "model_identity": deepcopy(run["model_identity"]),
-                }, temporary)
+                torch.save(
+                    {
+                        "schema_version": 2,
+                        "native_config": deepcopy(project["native_config"]),
+                        "model_state_dict": {key: value.detach().cpu() for key, value in model.state_dict().items()},
+                        "optimizer_steps": run["step"],
+                        "objective": run["objective"],
+                        "model_identity": deepcopy(run["model_identity"]),
+                    },
+                    temporary,
+                )
                 os.replace(temporary, directory / "checkpoint.pt")
             finally:
                 if temporary.exists():
@@ -244,7 +265,9 @@ def train(application, run):
                 },
                 state="stopped" if workspace._STOP.is_set() else "completed",
             )
-            run["logs"].append("Native weights and exact tokenizer saved. Fine-tuning is supported; exact optimizer resume is not.")
+            run["logs"].append(
+                "Native weights and exact tokenizer saved. Fine-tuning is supported; exact optimizer resume is not."
+            )
             persist_run(run)
         except Exception as exc:
             workspace.logger.exception("Native workbench training failed")
@@ -263,6 +286,7 @@ def train(application, run):
 def evaluation_metrics(model, tokenizer, samples, sequence_length):
     """Compute real held-out prediction loss without expert regularization."""
     import torch
+
     rows = examples(tokenizer, samples, sequence_length)
     total_loss = 0.0
     model.eval()
@@ -288,8 +312,13 @@ def evaluate(run, project):
     model, tokenizer = checkpoint_load(run)
     try:
         result = evaluation_metrics(model, tokenizer, samples, run["configuration"]["training"]["sequenceLength"])
-        result.update(dataset_sha256=dataset["sha256"], run_id=run["id"], objective=run["objective"],
-                      measured_at=workspace.now(), device="cpu")
+        result.update(
+            dataset_sha256=dataset["sha256"],
+            run_id=run["id"],
+            objective=run["objective"],
+            measured_at=workspace.now(),
+            device="cpu",
+        )
         workspace.atomic_json(workspace.run_dir(run["project_id"], run["id"]) / "evaluation.json", result)
         return result
     finally:
@@ -300,6 +329,7 @@ def evaluate(run, project):
 def generate(run, data):
     """Generate bounded text from one exact native checkpoint, without downloads."""
     import torch
+
     prompt = data.get("prompt")
     maximum = data.get("max_new_tokens", 32)
     temperature = data.get("temperature", 0.7)

@@ -25,7 +25,9 @@ def make_client(key: str | None = "test-runtime-only") -> TestClient:
         await ws.close()
 
     app.add_middleware(RuntimeAccessMiddleware, key_provider=lambda: key)
-    app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173"], allow_methods=["*"], allow_headers=["*"])
+    app.add_middleware(
+        CORSMiddleware, allow_origins=["http://localhost:5173"], allow_methods=["*"], allow_headers=["*"]
+    )
     return TestClient(app)
 
 
@@ -47,9 +49,16 @@ def test_unconfigured_key_is_explicit_unavailable_not_type_error():
 
 def test_preflight_is_not_authorization():
     with make_client() as client:
-        assert client.options("/v1/status", headers={
-            "Origin": "http://localhost:5173", "Access-Control-Request-Method": "GET",
-        }).status_code == 200
+        assert (
+            client.options(
+                "/v1/status",
+                headers={
+                    "Origin": "http://localhost:5173",
+                    "Access-Control-Request-Method": "GET",
+                },
+            ).status_code
+            == 200
+        )
         assert client.get("/v1/status").status_code == 401
 
 

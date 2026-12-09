@@ -15,14 +15,17 @@ from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Whitespace
 
-from src.interfaces.web.routes import builder, workbench as wb, workbench_runtime as runtime
+from src.interfaces.web.routes import builder
+from src.interfaces.web.routes import workbench as wb
+from src.interfaces.web.routes import workbench_runtime as runtime
 
 
 @pytest.fixture
 def client(tmp_path, monkeypatch):
     app = Flask(__name__)
     app.config.update(
-        TESTING=True, SECRET_KEY="isolated-test",
+        TESTING=True,
+        SECRET_KEY="isolated-test",
         WORKBENCH_PROJECT_ROOT=tmp_path / "projects",
         WORKBENCH_ARTIFACT_ROOT=tmp_path / "artifacts",
     )
@@ -51,21 +54,49 @@ def url(project, suffix=""):
 
 def configured(client, tmp_path, offering="b3_504m"):
     project = new_project(client, offering=offering)
-    tokenizer = Tokenizer(WordLevel(
-        vocab={"[UNK]": 0, "alpha": 1, "beta": 2, "gamma": 3, "delta": 4,
-               "one": 5, "two": 6, "three": 7, "four": 8, "five": 9,
-               "six": 10, "seven": 11, "eight": 12, "nine": 13, "ten": 14, "end": 15},
-        unk_token="[UNK]",
-    ))
+    tokenizer = Tokenizer(
+        WordLevel(
+            vocab={
+                "[UNK]": 0,
+                "alpha": 1,
+                "beta": 2,
+                "gamma": 3,
+                "delta": 4,
+                "one": 5,
+                "two": 6,
+                "three": 7,
+                "four": 8,
+                "five": 9,
+                "six": 10,
+                "seven": 11,
+                "eight": 12,
+                "nine": 13,
+                "ten": 14,
+                "end": 15,
+            },
+            unk_token="[UNK]",
+        )
+    )
     tokenizer.pre_tokenizer = Whitespace()
     tokenizer.save(str(tmp_path / "tokenizer.json"))
     (tmp_path / "train.txt").write_text("alpha beta gamma delta\none two three four\n", encoding="utf-8")
     (tmp_path / "valid.txt").write_text("alpha gamma beta\nfive six seven\n", encoding="utf-8")
     native = deepcopy(wb.NATIVE_TEMPLATE)
-    native.update(embed_dim=16, num_heads=2, num_layers=1, vocab_size=16,
-                  num_experts=2, expert_dim=16, experts_per_token=1,
-                  image_embed_dim=16, audio_embed_dim=16, max_seq_length=16,
-                  use_mhc=False, use_gradient_checkpointing=False, dropout=0.0)
+    native.update(
+        embed_dim=16,
+        num_heads=2,
+        num_layers=1,
+        vocab_size=16,
+        num_experts=2,
+        expert_dim=16,
+        experts_per_token=1,
+        image_embed_dim=16,
+        audio_embed_dim=16,
+        max_seq_length=16,
+        use_mhc=False,
+        use_gradient_checkpointing=False,
+        dropout=0.0,
+    )
     project["native_config"] = native
     project["dataset"].update(path=str(tmp_path / "train.txt"), validation_path=str(tmp_path / "valid.txt"))
     project["tokenizer"]["path"] = str(tmp_path / "tokenizer.json")
@@ -112,9 +143,13 @@ def test_offerings_are_reference_metadata_not_certified_native_models(client):
     assert offerings["b3_504m"]["status"] == "reference_only"
     assert offerings["b3_504m"]["certified"] is False
 
-    b1 = client.post("/api/v1/builder/workbench/projects", json={
-        "name": "B1 reference only", "offering": "b1_39m",
-    }).json["project"]
+    b1 = client.post(
+        "/api/v1/builder/workbench/projects",
+        json={
+            "name": "B1 reference only",
+            "offering": "b1_39m",
+        },
+    ).json["project"]
     result = client.post(url(b1, "/preflight")).json
     architecture = next(item for item in result["checks"] if item["id"] == "architecture")
     assert architecture["status"] == "blocked"
@@ -134,9 +169,13 @@ def test_explicit_native_b3_config_does_not_certify_b1_reference(client, tmp_pat
 @pytest.mark.parametrize("offering", list(wb.get_builder_offering_presets()))
 def test_offering_starter_preserves_reference_and_safe_execution_defaults(client, offering):
     preset = wb.get_builder_offering_presets()[offering]
-    response = client.post("/api/v1/builder/workbench/projects", json={
-        "name": f"{preset['name']} experiment", "offering": offering,
-    })
+    response = client.post(
+        "/api/v1/builder/workbench/projects",
+        json={
+            "name": f"{preset['name']} experiment",
+            "offering": offering,
+        },
+    )
     assert response.status_code == 201
     project = response.json["project"]
     assert project["offering"] == offering and project["model"] == preset["model"]
@@ -168,10 +207,16 @@ def test_project_round_trip_conflict_and_export(client):
     assert imported.json["project"]["notes"] == project["notes"]
 
 
-@pytest.mark.parametrize("changes", [
-    {"name": ""}, {"dataset": []}, {"native_config": {}},
-    {"training": {"batchSize": 0}}, {"notes": []},
-])
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"name": ""},
+        {"dataset": []},
+        {"native_config": {}},
+        {"training": {"batchSize": 0}},
+        {"notes": []},
+    ],
+)
 def test_bad_projects_rejected_without_overwrite(client, changes):
     project = new_project(client)
     project.update(changes)
@@ -244,6 +289,7 @@ def test_dataset_read_is_bounded_and_jsonl_errors_explicit(client, tmp_path, mon
 
 def test_native_training_finetune_evaluation_inference_and_export(client, tmp_path):
     import torch
+
     old_threads = torch.get_num_threads()
     torch.set_num_threads(1)
     try:
@@ -273,23 +319,29 @@ def test_native_training_finetune_evaluation_inference_and_export(client, tmp_pa
         assert evaluation.status_code == 200, evaluation.json
         assert evaluation.json["result"]["samples"] == 2
         assert evaluation.json["result"]["perplexity"] > 0
-        generation = client.post(url(project, base + "/generate"), json={"confirmation": True, "prompt": "alpha beta", "max_new_tokens": 2})
+        generation = client.post(
+            url(project, base + "/generate"), json={"confirmation": True, "prompt": "alpha beta", "max_new_tokens": 2}
+        )
         assert generation.status_code == 200, generation.json
         assert generation.json["result"]["generated_tokens"] == 2
         exported = client.get(url(project, base + "/export"))
         assert exported.status_code == 200
         with zipfile.ZipFile(io.BytesIO(exported.data)) as archive:
-            assert {"checkpoint.pt", "tokenizer.json", "run.json", "evaluation.json", "manifest.json"} <= set(archive.namelist())
+            assert {"checkpoint.pt", "tokenizer.json", "run.json", "evaluation.json", "manifest.json"} <= set(
+                archive.namelist()
+            )
             assert json.loads(archive.read("run.json"))["metrics"]["samples"] == 2
             manifest = json.loads(archive.read("manifest.json"))
             assert manifest["provenance_status"] == "measured"
             assert manifest["model_identity"] == identity
-            assert manifest["artifacts_sha256"]["checkpoint.pt"] == hashlib.sha256(
-                archive.read("checkpoint.pt")
-            ).hexdigest()
-            assert manifest["artifacts_sha256"]["tokenizer.json"] == hashlib.sha256(
-                archive.read("tokenizer.json")
-            ).hexdigest()
+            assert (
+                manifest["artifacts_sha256"]["checkpoint.pt"]
+                == hashlib.sha256(archive.read("checkpoint.pt")).hexdigest()
+            )
+            assert (
+                manifest["artifacts_sha256"]["tokenizer.json"]
+                == hashlib.sha256(archive.read("tokenizer.json")).hexdigest()
+            )
         project["training"].update(mode="finetune", checkpoint_run_id=run["id"], maxSteps=1)
         project = client.put(url(project), json=project).json["project"]
         assert client.post(url(project, "/preflight")).json["ready"] is True
@@ -301,7 +353,10 @@ def test_native_training_finetune_evaluation_inference_and_export(client, tmp_pa
         with client.application.app_context():
             path = wb.run_dir(project["id"], run["id"]) / "checkpoint.pt"
         path.write_bytes(b"corrupt")
-        assert client.post(url(project, base + "/generate"), json={"confirmation": True, "prompt": "alpha"}).status_code == 400
+        assert (
+            client.post(url(project, base + "/generate"), json={"confirmation": True, "prompt": "alpha"}).status_code
+            == 400
+        )
         assert client.get(url(project, base + "/export")).status_code == 400
     finally:
         torch.set_num_threads(old_threads)
@@ -309,15 +364,17 @@ def test_native_training_finetune_evaluation_inference_and_export(client, tmp_pa
 
 def math_is_finite(value):
     import math
+
     return value is not None and math.isfinite(value)
 
 
 def test_prefix_next_token_examples_exclude_target_and_later_tokens():
-    tokenizer = Tokenizer(WordLevel(
-        vocab={"[UNK]": 0, "alpha": 1, "beta": 2, "gamma": 3, "delta": 4,
-               "five": 5, "different": 6, "suffix": 7},
-        unk_token="[UNK]",
-    ))
+    tokenizer = Tokenizer(
+        WordLevel(
+            vocab={"[UNK]": 0, "alpha": 1, "beta": 2, "gamma": 3, "delta": 4, "five": 5, "different": 6, "suffix": 7},
+            unk_token="[UNK]",
+        )
+    )
     tokenizer.pre_tokenizer = Whitespace()
     original = runtime.examples(tokenizer, ["alpha beta gamma delta five"], 3)
     perturbed_future = runtime.examples(tokenizer, ["alpha beta gamma delta different suffix"], 3)
@@ -345,14 +402,32 @@ def test_real_accumulation_matches_mean_gradient():
     expected = deepcopy(model)
     optimizer = torch.optim.AdamW(expected.parameters(), lr=0.001)
     rows = [([0], 1), ([1], 0)]
-    loss = sum(torch.nn.functional.cross_entropy(expected(input_ids=torch.tensor([prefix]))["logits"][:, -1, :], torch.tensor([target])) for prefix, target in rows) / 2
+    loss = (
+        sum(
+            torch.nn.functional.cross_entropy(
+                expected(input_ids=torch.tensor([prefix]))["logits"][:, -1, :], torch.tensor([target])
+            )
+            for prefix, target in rows
+        )
+        / 2
+    )
     loss.backward()
     torch.nn.utils.clip_grad_norm_(expected.parameters(), 1.0)
     optimizer.step()
     steps = []
-    runtime.training_batches(model, rows, {
-        "learningRate": 0.001, "seed": 42, "epochs": 1, "maxSteps": 1, "gradAccumSteps": 2,
-    }, threading.Event(), lambda *values: steps.append(values))
+    runtime.training_batches(
+        model,
+        rows,
+        {
+            "learningRate": 0.001,
+            "seed": 42,
+            "epochs": 1,
+            "maxSteps": 1,
+            "gradAccumSteps": 2,
+        },
+        threading.Event(),
+        lambda *values: steps.append(values),
+    )
     assert len(steps) == 1
     assert torch.allclose(model.weight, expected.weight)
 
@@ -366,10 +441,16 @@ def test_interrupted_job_is_not_reported_as_running(client):
     project = new_project(client)
     with client.application.app_context():
         run_id = "b" * 32
-        wb.atomic_json(wb.run_dir(project["id"], run_id) / "run.json", {
-            "id": run_id, "project_id": project["id"], "state": "running",
-            "created_at": wb.now(), "checkpoint": False,
-        })
+        wb.atomic_json(
+            wb.run_dir(project["id"], run_id) / "run.json",
+            {
+                "id": run_id,
+                "project_id": project["id"],
+                "state": "running",
+                "created_at": wb.now(),
+                "checkpoint": False,
+            },
+        )
     result = client.get(url(project, f"/runs/{run_id}")).json["run"]
     assert result["state"] == "interrupted"
     assert "restarted" in result["error"]
@@ -406,6 +487,7 @@ def test_atomic_project_save_failure_keeps_revision(client):
 def test_cooperative_stop_does_not_apply_partial_accumulation():
     import torch
     from torch import nn
+
     stop = threading.Event()
 
     class StoppingModel(nn.Module):
@@ -420,9 +502,19 @@ def test_cooperative_stop_does_not_apply_partial_accumulation():
     model = StoppingModel()
     before = model.weight.detach().clone()
     updates = []
-    steps, _ = runtime.training_batches(model, [([0], 1), ([0], 1)], {
-        "seed": 42, "learningRate": 0.001, "epochs": 1, "maxSteps": 1, "gradAccumSteps": 2,
-    }, stop, lambda *args: updates.append(args))
+    steps, _ = runtime.training_batches(
+        model,
+        [([0], 1), ([0], 1)],
+        {
+            "seed": 42,
+            "learningRate": 0.001,
+            "epochs": 1,
+            "maxSteps": 1,
+            "gradAccumSteps": 2,
+        },
+        stop,
+        lambda *args: updates.append(args),
+    )
     assert steps == 0
     assert updates == []
     assert torch.equal(before, model.weight)
@@ -430,6 +522,7 @@ def test_cooperative_stop_does_not_apply_partial_accumulation():
 
 def test_native_worker_stops_at_boundary_and_publishes_checkpoint(client, tmp_path, monkeypatch):
     import torch
+
     old_threads = torch.get_num_threads()
     torch.set_num_threads(1)
     step_reached = threading.Event()
@@ -441,6 +534,7 @@ def test_native_worker_stops_at_boundary_and_publishes_checkpoint(client, tmp_pa
             update(*args)
             step_reached.set()
             assert continue_training.wait(10)
+
         return original(model, rows, settings, stop, held_update)
 
     monkeypatch.setattr(runtime, "training_batches", held_training)
@@ -475,6 +569,7 @@ def test_execution_slot_excludes_legacy_and_other_projects(client):
 
 def test_concurrent_json_reads_and_atomic_replacement(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
+
     path = tmp_path / "run.json"
     wb.atomic_json(path, {"step": 0})
 
@@ -498,9 +593,14 @@ def test_insufficient_or_unavailable_memory_blocks_execution(client, tmp_path, m
     project = configured(client, tmp_path)
     project["training"]["device"] = device
     project = client.put(url(project), json=project).json["project"]
-    monkeypatch.setattr(wb, "telemetry", lambda: {
-        "ram_available_gb": 0.001, "vram_free_gb": None,
-    })
+    monkeypatch.setattr(
+        wb,
+        "telemetry",
+        lambda: {
+            "ram_available_gb": 0.001,
+            "vram_free_gb": None,
+        },
+    )
     response = client.post(url(project, "/preflight"))
     assert response.status_code == 200 and not response.json["ready"]
     assert next(item for item in response.json["checks"] if item["id"] == "memory")["status"] == "blocked"
@@ -509,11 +609,14 @@ def test_insufficient_or_unavailable_memory_blocks_execution(client, tmp_path, m
     assert response.status_code == 422
 
 
-@pytest.mark.parametrize("content,format,detail", [
-    (b"\xff\xfe", "text", "UTF-8"),
-    (b'{"text":bad}\n', "jsonl", "line 1"),
-    (b'{"not_text":5}\n', "jsonl", "string field"),
-])
+@pytest.mark.parametrize(
+    "content,format,detail",
+    [
+        (b"\xff\xfe", "text", "UTF-8"),
+        (b'{"text":bad}\n', "jsonl", "line 1"),
+        (b'{"not_text":5}\n', "jsonl", "string field"),
+    ],
+)
 def test_invalid_dataset_has_actionable_preflight_error(client, tmp_path, content, format, detail):
     project = configured(client, tmp_path)
     (tmp_path / "train.txt").write_bytes(content)
@@ -526,15 +629,18 @@ def test_invalid_dataset_has_actionable_preflight_error(client, tmp_path, conten
 
 def test_actual_flask_factory_registers_workspace_without_pipeline_start(tmp_path, monkeypatch):
     import logging
+
     from src.core.config import data_paths
     from src.interfaces.web import server
+
     monkeypatch.setattr(server, "PIPELINE_AVAILABLE", False)
     monkeypatch.setattr(server, "project_root", str(tmp_path))
     monkeypatch.setattr(server, "get_rich_logger", lambda *args, **kwargs: logging.getLogger("test-factory"))
     monkeypatch.setattr(data_paths, "enforce_data_drive", lambda: None)
     app = server.create_app()
-    app.config.update(TESTING=True, WORKBENCH_PROJECT_ROOT=tmp_path / "projects",
-                      WORKBENCH_ARTIFACT_ROOT=tmp_path / "artifacts")
+    app.config.update(
+        TESTING=True, WORKBENCH_PROJECT_ROOT=tmp_path / "projects", WORKBENCH_ARTIFACT_ROOT=tmp_path / "artifacts"
+    )
     with app.test_client() as value:
         assert value.get("/api/v1/builder/workbench/bootstrap").status_code == 401
         with value.session_transaction() as session:

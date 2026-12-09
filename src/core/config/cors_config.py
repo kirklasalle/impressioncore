@@ -11,7 +11,6 @@ Status: Active
 """
 
 import os
-from typing import List
 
 
 def get_allowed_origins() -> list[str]:

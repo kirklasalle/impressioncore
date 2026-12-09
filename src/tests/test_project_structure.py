@@ -72,6 +72,7 @@ class TestRootCleanliness:
         "history",
         ".goliath_backups",
         ".goliath_logs",
+        ".mypy_cache",
         ".pytest_cache",
         ".ruff_cache",
         "__pycache__",

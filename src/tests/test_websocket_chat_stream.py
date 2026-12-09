@@ -30,7 +30,10 @@ class MockTriadInstance:
 
 
 @pytest.fixture(autouse=True)
-def setup_mock_triad():
+def setup_mock_triad(monkeypatch):
+    from agent0core.config import default_config as agent_config
+
+    monkeypatch.setattr(agent_config, "api_key", "test-ws-key")
     # Save original state
     orig_triad = api_state.triad_instance
     # Setup mock
@@ -50,7 +53,7 @@ def test_websocket_chat_stream_success():
     # Ensure session exists or can be written to
     session_manager.save_session(session_id, {"messages": []})
     
-    with client.websocket_connect("/v1/chat/stream") as websocket:
+    with client.websocket_connect("/v1/chat/stream", headers={"x-api-key": "test-ws-key"}) as websocket:
         # Send Handshake Request
         websocket.send_json({
             "prompt": "Hello test world",

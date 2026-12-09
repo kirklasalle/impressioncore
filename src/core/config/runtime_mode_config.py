@@ -40,7 +40,6 @@ class RuntimeModeConfig:
     fps_switch_threshold: float = 18.0
 
 
-
 def load_runtime_mode_config() -> RuntimeModeConfig:
     """Load runtime mode config from environment variables with safe defaults."""
     return RuntimeModeConfig(
