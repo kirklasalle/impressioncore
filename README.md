@@ -136,7 +136,7 @@ ImpressionCore standardizes on four canonical model tiers alongside the C1 Triad
 > **Reference Preset Note:** The table below documents the canonical architectural target matrix. Currently registered UI offering defaults in [`src/core/config/presets.py`](src/core/config/presets.py) carry larger reference dimensions (`hiddenSize` 768 / 832 / 3072 / 4096) and are marked `unavailable` (`b1_39m`, `b2_50m`) or `reference_only` (`b3_504m`, `b3_3b`) in the Workbench until certified native adapters exist.
 
 | Model Tier | Parameters | Hidden Dim | Layers | Heads | Context Window | Max Seq Len | Target Hardware | Primary Use Case |
-|---|---|---|---|---|---|---|---|---|
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | **B1 Hope** (`b1_39m`) | **39M** | 512 | 8 | 8 | 512 | 128 | GTX 1050 Ti (4GB) | Ultra-compact conversational baseline; 40s/epoch training; sub-second latency |
 | **B2 Insight** (`b2_50m`) | **50M** | 640 | 12 | 10 | 1024 | 256 | GTX 1050 Ti / RTX 3050 | Balanced multimodal processing; speech/vision fusion; structured reasoning |
 | **B3 Apex** (`b3_504m`) | **504M** | 1024 | 24 | 16 | 2048 | 512 | RTX 3060 / 4060 (6-8GB) | High-capability distillation engine; Multi-Head Latent Attention (MLA) |
@@ -181,12 +181,14 @@ ImpressionCore operates under a non-metaphorical **Hemispheric Brain-Triad Archi
 All cognitive operations, agents, and builder services strictly enforce **Kirk LaSalle's 10 Permanent Active Directives** as defined in [`Permanent_Active_Directives.txt`](Permanent_Active_Directives.txt):
 
 #### **Core Tenets**
+
 - **Human-Centric Assistance:** Designed to serve as a lifelong digital partner for the human species, the platform prioritizes user safety by managing secure digital identities, preventing data misuse, and providing personalized support tailored to individual needs.
 - **Promotion of Growth:** The platform facilitates the intellectual and personal development of the human species through features such as sentiment analysis, communication development, creative writing, and educational tools—empowering users to achieve their full potential.
 - **Dialogue and Resolution (Socratic Method):** Utilize the Socratic method—active listening and reciprocal inquiry—to cultivate a comprehensive understanding of diverse perspectives and integrate human-like reasoning into interactions.
 - **Wellness and Prosperity:** Incorporate adaptive technologies to enhance overall wellness, including secure communication handling, emotional intelligence in interactions, and tools to streamline daily tasks—thereby fostering a balanced and prosperous life.
 
 #### **Technical Directives**
+
 - **Brain-Inspired Architecture:** Multimodal LLM architecture modeled after the human brain, with specialized modules for logic, creativity, subconscious reasoning, and system oversight working together to simulate advanced reasoning and communication.
 - **Secure Digital Identity Management:** Unique digital imprint combining personal and biometric data with quantum-resistant cryptography, ensuring robust privacy and security.
 - **Modular Extensibility and Scalability:** Dynamic modular packages for expanding functionality, integrating seamlessly with classical and quantum computing systems.
@@ -227,26 +229,31 @@ ImpressionCore features a state-of-the-art **Glassmorphism Web Builder & Live Vi
 Here is the live ImpressionCore Model Builder & Runtime environment in production:
 
 ### **1. Unified Builder & Live Hardware Configuration**
+
 *Live hardware preflight, GPU memory allocation, and pipeline step controller (`http://127.0.0.1:5000/unified_builder`):*
 
 ![ImpressionCore Live Unified Builder](docs/assets/builder_live_unified_builder_top.png)
 
 ### **2. 3D Architectural Orbit & Dynamic Visualization**
+
 *Interactive 3D node orbit visualizer illustrating neural connectivity, layer transitions, and tensor activations:*
 
 ![ImpressionCore 3D Architecture Orbit](docs/assets/builder_live_architecture_orbit.png)
 
 ### **3. Live Model Definition & Preset Selector**
+
 *Selecting canonical presets with live parameter auto-population and GTX 1050 Ti VRAM budget bar:*
 
 ![ImpressionCore Model Definition Parameters](docs/assets/builder_live_architecture_details.png)
 
 ### **4. Real-Time Training Progress & Telemetry**
+
 *Active training monitor with live loss convergence, learning rate annealing, step progress, and checkpoint status:*
 
 ![ImpressionCore Live Training Progress](docs/assets/builder_live_training_progress.png)
 
 ### **5. Tensor Shape Tracer & PyTorch Code Mapper**
+
 *Deep introspection tools tracing forward tensor dimensions and mapping live architecture layers to underlying PyTorch source code:*
 
 ![ImpressionCore Tensor Shape Tracer](docs/assets/builder_live_shape_tracer.png)
@@ -254,21 +261,25 @@ Here is the live ImpressionCore Model Builder & Runtime environment in productio
 ![ImpressionCore PyTorch Code Mapper](docs/assets/builder_live_code_mapper.png)
 
 ### **6. Live Model Chat & Conversational Interface**
+
 *Live model assistant interface for querying architecture parameters, monitoring training, and running prompts:*
 
 ![ImpressionCore Model Chat Interface](docs/assets/builder_live_chat.png)
 
 ### **7. Interactive Configuration & VRAM Optimization**
+
 *Dynamic parameter sliders for hidden size, layers, and context length with real-time hardware impact scoring:*
 
 ![ImpressionCore Interactive Configuration](docs/assets/builder_live_interactive_config.png)
 
 ### **8. Multimodal Vision, Depth & Sensor Tracking**
+
 *Sensor fusion tracking array incorporating camera streams, depth sensors, and spatial acoustic positioning:*
 
 ![ImpressionCore Multimodal Vision Tracking](docs/assets/screenshot53-frontend-kinect.png)
 
 ### **9. Consumer Hardware Validation (<4GB VRAM on GTX 1050 Ti)**
+
 *Task Manager verification proving stable GPU memory utilization under the 4GB budget during training and inference:*
 
 ![ImpressionCore GPU Performance Screenshot](docs/assets/TaskManager-GPU_Performance_Screenshot.png)
@@ -363,7 +374,7 @@ python src/dev_tools/exercise_builder_site.py
 ## 📚 **Documentation Portal**
 
 | Document | Purpose |
-|---|---|
+| --- | --- |
 | **[⚡ User Guide](docs/user/user_guide.md)** | Step-by-step user manual with 10-step model building guide and live UI screenshots |
 | **[🏗️ Model Developer Guide](docs/developer/model_developer_guide.md)** | Architectural specs, mathematical formulations, and PyTorch implementations |
 | **[🔬 2026 Models Deep Audit & Roadmap](docs/analysis_reports/impressioncore_models_deep_audit_and_roadmap_2026.md)** | Comprehensive audit of B1, B2, B3, C1, GGUF quantization, and roadmap |
