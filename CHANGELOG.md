@@ -3,6 +3,15 @@
 All notable changes to the ImpressionCore project are documented in this file.
 
 
+## [1.0.10] - 2026-12-10
+
+### Kinect FPS Recovery & GTX 1050 Ti VRAM Offload Optimization
+
+- **Kinect HCEP Divide-by-Zero & CPU Face Recognition Throttling (`src/orchestrator/orbcloud_vision.py`):** Fixed `ZeroDivisionError: float division by zero` when Kinect pose depth `fz == 0.0` in `_buffer_loop` and `_update_hcep`, and throttled heavy synchronous CPU `face_recognition` (`engine.process_frame`) to once every `2.0 s` while reapplying cached metadata on intermediate frames (removing the `~435 ms/frame` stall).
+- **External Local LLM Mode & CPU Embeddings (`src/orchestrator/unified_triad.py`, `src/orchestrator/vector_connector.py`, `src/interfaces/triad_api.py`, `src/dev_tools/scripts/launch_living_avatar.py`):** Added `IMPRESSIONCORE_EXTERNAL_LLM=1` loopback delegation to local `llama-server`/Ollama (skipping redundant PyTorch FP16 `InternVL2-1B` CUDA allocation), defaulted `VectorMemoryConnector` to CPU (`IMPRESSIONCORE_EMBEDDING_DEVICE=cpu`), and reused `wire_agent0core`'s single `VectorMemoryConnector` inside `triad_api.py` (reclaiming `~2.0 GB` VRAM on GTX 1050 Ti for Windows DWM and WebGL).
+- **Verification:** **52 passed** across Phase 0–6 suites + `test_launcher_logtracing.py` + `test_fps_and_vram_optimization.py`, and `ruff check` **0 errors**.
+
+
 ## [1.0.9] - 2026-12-10
 
 ### Crash-Proof Living Avatar Launcher & Persistent JSONL Logtracing

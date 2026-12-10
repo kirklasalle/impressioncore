@@ -123,6 +123,7 @@ Then open **`http://127.0.0.1:5173/`** in Chrome or Edge.
 
 - **Workstation:** Windows 10 Pro 64-bit · Intel Core i5-4460 (4C/4T Haswell AVX2) · 32 GB DDR3-1560 · NVIDIA GeForce GTX 1050 Ti (`4,096 MiB` VRAM, DisplayPort monitor output — *no HDMI*).
 - **Memory Allocation:**
-  - `Qwen3-1.7B-Q4_K_M` CUDA (`q8_0` KV cache, `2048–4096` ctx): **`~1,682–1,743 MiB` VRAM** (`> 2.3 GiB` free headroom).
+  - `Qwen3-1.7B-Q4_K_M` CUDA (`q8_0` KV cache, `2048–4096` ctx): **`~1,682–1,743 MiB` VRAM** (`~1.8 GB / 4.0 GB`, leaving `> 2 GB` free headroom for Windows DWM and 60 FPS WebGL). `launch_living_avatar.bat` automatically sets `IMPRESSIONCORE_EXTERNAL_LLM=1` and `IMPRESSIONCORE_EMBEDDING_DEVICE=cpu` so `triad_api.py` skips loading a duplicate FP16 `InternVL2-1B` (`~1.9 GB`) onto CUDA and keeps the single `VectorMemoryConnector` (`all-MiniLM-L6-v2`) on CPU.
   - Silero VAD v6 + Whisper `tiny.en` + Persistent Piper TTS + InsightFace `w600k_mbf.onnx` + WeSpeaker `voxceleb_resnet34_LM.onnx` + Mode B `PhotorealVideoWorker`: **`0 MiB` VRAM** (all CPU-bound).
+  - Kinect `orbcloud_vision.py` throttles heavy synchronous CPU `face_recognition` to once every `2.0 s` while reusing cached metadata across intermediate frames, keeping native FaceTrackLib + Candide-3 tracking smooth.
 - **Optional Future Unlock:** Moving the HP Z24x DisplayPort cable onto the motherboard Intel HD 4600 iGPU via Lenovo BIOS (*Devices → Video Setup → Active Video: `IGD`, Multi-Monitor: `Enabled`*) reclaims an additional `+450–650 MiB` CUDA VRAM whenever desired, without affecting ImpressionCore today.

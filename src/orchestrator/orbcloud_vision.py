@@ -20,6 +20,7 @@ except ImportError:
 import cv2
 import numpy as np
 import torch
+
 try:
     import wmi
     WMI_AVAILABLE = True
@@ -78,7 +79,7 @@ class PSEyeWrapper:
                 return False, None
             # Handle both single camera (direct values) and multi-camera (lists)
             if isinstance(result, tuple) and len(result) == 2:
-                frame, timestamp = result
+                frame, _timestamp = result
             else:
                 frame = result
             # Verify frame is valid numpy array with content
@@ -257,6 +258,9 @@ class OrbCloudVision:
         # Neural Throttling (Inference FPS Cap)
         self.last_inference_time = {} # cam_id -> float
         self.inference_fps_limit = 10.0  # [PERF] Increased from 5.0 for smoother detection
+        self._last_face_rec_time: float = 0.0
+        self._face_rec_interval_s: float = 2.0
+        self._cached_face_rec_meta: dict[str, Any] = {}
 
         # Pineal Memory (Persistence)
         self.memory_file = "logs/pineal_memory.json"
@@ -662,48 +666,52 @@ class OrbCloudVision:
                                                         "native_kinect": True
                                                     })
 
-                                                    # [ENHANCEMENT] Perform Recognition & Analysis on Native Tracking Result
+                                                    # [ENHANCEMENT] Throttle heavy CPU face_recognition so Kinect tracking stays 20-30 FPS
                                                     if FACE_REC_AVAILABLE and k_frame is not None:
-                                                        try:
-                                                            engine = get_face_engine()
-                                                            rec_results = engine.process_frame(k_frame, scale=0.5)
+                                                        if (now - self._last_face_rec_time) >= self._face_rec_interval_s:
+                                                            self._last_face_rec_time = now
+                                                            try:
+                                                                engine = get_face_engine()
+                                                                rec_results = engine.process_frame(k_frame, scale=0.25)
 
-                                                            emotion_analyzer = get_emotion_analyzer()
-                                                            liveness_detector = get_liveness_detector()
+                                                                emotion_analyzer = get_emotion_analyzer()
+                                                                liveness_detector = get_liveness_detector()
+                                                                updated_meta: dict[str, Any] = {}
 
-                                                            if rec_results:
-                                                                res = rec_results[0]
-                                                                identity = res.identity
-                                                                if identity:
-                                                                    det_list[0]["identity_name"] = identity.name
-                                                                    det_list[0]["identity_id"] = identity.id
+                                                                if rec_results:
+                                                                    res = rec_results[0]
+                                                                    identity = res.identity
+                                                                    if identity:
+                                                                        updated_meta["identity_name"] = identity.name
+                                                                        updated_meta["identity_id"] = identity.id
 
-                                                                    # Preserve Neural Landmarks if native failed or empty
-                                                                    if not det_list[0].get("landmarks") and hasattr(res, 'landmarks'):
-                                                                        # Normalize landmarks (res.landmarks is usually in pixels)
-                                                                        raw_landmarks = res.landmarks
-                                                                        norm_landmarks = {}
-                                                                        h_img, w_img = k_frame.shape[:2]
-                                                                        for feature, pts in raw_landmarks.items():
-                                                                            norm_landmarks[feature] = [[p[0]/w_img, p[1]/h_img] for p in pts]
-                                                                        det_list[0]["landmarks"] = norm_landmarks
-                                                                    det_list[0]["confidence"] = res.confidence
-                                                                    # [FIX] Frontend expects 'label' for the overlay name
-                                                                    det_list[0]["label"] = f"{identity.name} ({int(res.confidence * 100)}%)"
+                                                                        if not det_list[0].get("landmarks") and hasattr(res, 'landmarks'):
+                                                                            raw_landmarks = res.landmarks
+                                                                            norm_landmarks = {}
+                                                                            h_img, w_img = k_frame.shape[:2]
+                                                                            for feature, pts in raw_landmarks.items():
+                                                                                norm_landmarks[feature] = [[p[0]/w_img, p[1]/h_img] for p in pts]
+                                                                            det_list[0]["landmarks"] = norm_landmarks
+                                                                        updated_meta["confidence"] = res.confidence
+                                                                        updated_meta["label"] = f"{identity.name} ({int(res.confidence * 100)}%)"
 
-                                                                # Emotion & Liveness
-                                                                if emotion_analyzer.is_available():
-                                                                    emo_res = emotion_analyzer.analyze_face(k_frame, det_list[0]["bbox"], res.track_id)
-                                                                    if emo_res:
-                                                                        det_list[0]["emotion"] = emo_res.to_dict()
+                                                                    if emotion_analyzer.is_available():
+                                                                        emo_res = emotion_analyzer.analyze_face(k_frame, det_list[0]["bbox"], res.track_id)
+                                                                        if emo_res:
+                                                                            updated_meta["emotion"] = emo_res.to_dict()
 
-                                                                live_res = liveness_detector.check_liveness(k_frame, det_list[0]["bbox"], res.track_id, depth_frame)
-                                                                det_list[0]["liveness"] = live_res.to_dict()
+                                                                    live_res = liveness_detector.check_liveness(k_frame, det_list[0]["bbox"], res.track_id, depth_frame)
+                                                                    updated_meta["liveness"] = live_res.to_dict()
 
-                                                                if identity:
-                                                                    log_event("VISION", f"Recognized User: {identity.name} [Native Pose + Neural Analysis]")
-                                                        except Exception as rec_err:
-                                                            logger.debug(f"Recognition analysis failed: {rec_err}")
+                                                                    if identity and self._cached_face_rec_meta.get("identity_id") != identity.id:
+                                                                        log_event("VISION", f"Recognized User: {identity.name} [Native Pose + Neural Analysis]")
+
+                                                                self._cached_face_rec_meta = updated_meta
+                                                            except Exception as rec_err:
+                                                                logger.debug(f"Recognition analysis failed: {rec_err}")
+
+                                                        if self._cached_face_rec_meta:
+                                                            det_list[0].update(self._cached_face_rec_meta)
 
                                                     face_tracked = True
 
@@ -734,8 +742,9 @@ class OrbCloudVision:
                                                 d = det_list[0]
                                                 bbox = d['bbox']
                                                 h, w = k_frame.shape[:2]
-                                                # Use Z from native pose if available, else 1.0
-                                                fz = d.get("pose", {}).get("tz", 1.0) if "pose" in d else 1.0
+                                                # Use Z from native pose if available and non-zero, else 1.0
+                                                raw_fz = d.get("pose", {}).get("tz", 1.0) if "pose" in d else 1.0
+                                                fz = max(abs(float(raw_fz)), 0.3) if raw_fz else 1.0
                                                 self._update_hcep([(bbox[0]+bbox[2]/2)/w, (bbox[1]+bbox[3]/2)/h, fz], {int(s_idx): det_list})
 
                                         except Exception as e:
@@ -1143,7 +1152,7 @@ class OrbCloudVision:
                     wrapper = PSEyeWrapper(eye)
 
                     # Test read a frame to verify it works
-                    ret, test_frame = wrapper.read()
+                    ret, _test_frame = wrapper.read()
                     if ret:
                         # Map to a special index (99, 100, 101...)
                         v_idx = 99 + i
@@ -1562,15 +1571,16 @@ class OrbCloudVision:
         if target_point:
             base_target = [float(target_point[0]), float(target_point[1])]
         else:
-            # Fallback to Heuristic if landmarks missing
+            # Fallback to Heuristic if landmarks missing; guard fz against zero/near-zero
+            safe_fz = max(abs(float(fz)), 0.3) if fz else 1.0
             if self.hcep_state["gaze_target_type"] == "LEFT_EYE":
-                base_target[0] -= 0.05 / fz
-                base_target[1] -= 0.05 / fz
+                base_target[0] -= 0.05 / safe_fz
+                base_target[1] -= 0.05 / safe_fz
             elif self.hcep_state["gaze_target_type"] == "RIGHT_EYE":
-                base_target[0] += 0.05 / fz
-                base_target[1] -= 0.05 / fz
+                base_target[0] += 0.05 / safe_fz
+                base_target[1] -= 0.05 / safe_fz
             elif self.hcep_state["gaze_target_type"] == "MOUTH":
-                base_target[1] += 0.08 / fz
+                base_target[1] += 0.08 / safe_fz
 
         # Apply jitter
         base_target[0] += self.hcep_state["micro_jitter"][0]

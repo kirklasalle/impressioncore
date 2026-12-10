@@ -29,13 +29,14 @@ class VectorMemoryConnector:
         # Initialize DB directory
         self.db_path.mkdir(parents=True, exist_ok=True)
 
-        # Try to load Sentence Transformer
+        # Try to load Sentence Transformer (default CPU so GTX 1050 Ti VRAM stays free for LLM + WebGL)
         try:
             from sentence_transformers import SentenceTransformer
-            # Use a lightweight model for GTX 1050 Ti compatibility
-            self.model = SentenceTransformer('all-MiniLM-L6-v2')
+
+            embed_device = os.environ.get("IMPRESSIONCORE_EMBEDDING_DEVICE", "cpu")
+            self.model = SentenceTransformer("all-MiniLM-L6-v2", device=embed_device)
             self.has_transformers = True
-            logger.info("VectorMemory: Loaded 'all-MiniLM-L6-v2' on device.")
+            logger.info(f"VectorMemory: Loaded 'all-MiniLM-L6-v2' on {embed_device}.")
         except ImportError:
             logger.warning("VectorMemory: sentence-transformers not found. Using random/hash embeddings (Not recommended for production).")
         except Exception as e:

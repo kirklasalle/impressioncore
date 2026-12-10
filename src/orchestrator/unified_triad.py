@@ -1,6 +1,9 @@
 import json
 import os
+import re
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -19,7 +22,6 @@ from src.orchestrator.message_protocol import pack_message
 from src.orchestrator.nexus_interpreter import NexusInterpreter
 from src.orchestrator.phoneme_utils import PhonemeProcessor
 from src.orchestrator.system_logger import log_event
-
 
 SAFE_LLM_NEXUS_COMMANDS: frozenset[str] = frozenset({
     "LOG",
@@ -44,14 +46,14 @@ class MockBrainModel(nn.Module):
         super().__init__()
         self.tokenizer = tokenizer
         self.dummy_param = nn.Parameter(torch.zeros(1))
-        
+
     def generate(self, input_ids, **kwargs):
         # We can construct a mock response based on the role in input_ids
         try:
             text = self.tokenizer.decode(input_ids[0], skip_special_tokens=False)
         except Exception:
             text = ""
-        
+
         response = "Hello from Mock Brain!"
         if "Logical/Analytic" in text or "Left" in text:
             response = "Left Brain Analytical Thought: [Analyzing structures and parameters. Logic holds.]"
@@ -59,11 +61,11 @@ class MockBrainModel(nn.Module):
             response = "Right Brain Creative Thought: ~Exploring patterns and alternative solutions.~"
         elif "Colossus" in text:
             response = "Colossus Central Executive: [Integrating hemispheric thoughts. Output formulated.]"
-            
+
         # Tokenize and return
         tokens = self.tokenizer.encode(text + response, return_tensors="pt")
         return tokens
-        
+
     def forward(self, input_ids, *args, **kwargs):
         batch_size = input_ids.shape[0]
         seq_len = input_ids.shape[1]
@@ -142,129 +144,143 @@ class UnifiedBrainTriad(nn.Module):
             log_event("TRIAD", f"Avatar Engine Unavailable: {e}", level="WARNING")
             self.avatar = None
 
-        # Initialize Models (Qwen Nano-Brain)
-        # Using Qwen2.5-0.5B-Instruct as the base "Brain" for all three roles.
-        # They will differ by System Prompt and Temperature parameters during execution.
+        # Initialize Models (or delegate to external CUDA llama-server / Ollama)
+        self.external_llm_mode = os.environ.get("IMPRESSIONCORE_EXTERNAL_LLM") == "1"
+        self.external_llm_url = os.environ.get("IMPRESSIONCORE_EXTERNAL_LLM_URL", "http://127.0.0.1:8081").rstrip("/")
+        self.external_llm_model = os.environ.get("IMPRESSIONCORE_EXTERNAL_LLM_MODEL", "Qwen3-1.7B-Q4_K_M")
+
         model_id = (
             self.config.get("model_id")
             or self.config.get("model_path")
             or self.config.get("tokenizer_path")
             or "OpenGVLab/InternVL2-1B"
         )
-        tokenizer_source = self.config.get("tokenizer_path", model_id)
-        model_revision = self.config.get("model_revision") or os.environ.get("IMPRESSIONCORE_MODEL_REVISION") or None
-        trust_remote_code = self._resolve_trust_remote_code(self.config, model_id)
-        load_kwargs: dict[str, Any] = {"trust_remote_code": trust_remote_code}
-        if model_revision:
-            load_kwargs["revision"] = model_revision
-        try:
-            from transformers import AutoProcessor
-            self.processor = AutoProcessor.from_pretrained(model_id, **load_kwargs)
-            if hasattr(self.processor, 'tokenizer'):
-                self.tokenizer = self.processor.tokenizer
-            else:
-                self.tokenizer = self.processor
-            log_event("TRIAD", f"Multimodal Processor Loaded for {model_id}")
-        except Exception as e:
-            log_event("TRIAD", f"Processor load failed ({e}), falling back to Tokenizer.", level="WARNING")
-            self.tokenizer = AutoTokenizer.from_pretrained(tokenizer_source)
+        if self.external_llm_mode:
             self.processor = None
-
-        if self.tokenizer.pad_token is None:
-            self.tokenizer.pad_token = self.tokenizer.eos_token
-        self.tokenizer.padding_side = 'left' # Critical for generation
-
-        try:
-            # AutoModel is required for InternVL2 (Multimodal)
-            from transformers import AutoModel, BitsAndBytesConfig
-            self.loading_phase = "LOAD_MODEL"
-            log_event("TRIAD", f"Loading {model_id} instances...")
-
-            # Quantization Setup
-            quant_type = self.config.get("quantization", None)
-            bnb_config = None
-            if quant_type == "4bit":
-                log_event("TRIAD", "Quantization: 4-bit (BitsAndBytes) Enabled")
-                bnb_config = BitsAndBytesConfig(
-                    load_in_4bit=True,
-                    bnb_4bit_compute_dtype=torch.float16,
-                    bnb_4bit_quant_type="nf4"
-                )
-
-            def _load_module():
-                # InternVL2 "meta tensor" fix: Monkeypatch torch.linspace to return CPU tensors
-                # By using numpy, we bypass torch's meta tensor dispatch completely.
-                import numpy as np
-                orig_linspace = torch.linspace
-                def patched_linspace(start, end, steps, *args, **kwargs):
-                    try:
-                        # Attempt standard (which might fail on meta device)
-                        return orig_linspace(start, end, steps, *args, **kwargs).to("cpu")
-                    except Exception:
-                        # Fallback: Manual calculation on CPU
-                        s = float(start)
-                        e = float(end)
-                        st = int(steps)
-                        if st <= 1:
-                            return torch.tensor([s], device="cpu")
-                        return torch.from_numpy(np.linspace(s, e, st)).to("cpu")
-                torch.linspace = patched_linspace
-
-                # Compatibility Patch: InternVLChatModel missing 'all_tied_weights_keys'
-                # This affects some newer transformers versions with InternVL2-1B
-                import transformers
-                if not hasattr(transformers.PreTrainedModel, "all_tied_weights_keys"):
-                    transformers.PreTrainedModel.all_tied_weights_keys = {}
-
-                try:
-                    try:
-                        with torch.device("cpu"):
-                            model = AutoModel.from_pretrained(
-                                model_id,
-                                quantization_config=bnb_config,
-                                torch_dtype=torch.float16,
-                                device_map=None,
-                                low_cpu_mem_usage=False,
-                                **load_kwargs,
-                            )
-                        return model.to(self.device).eval()
-                    except Exception as e:
-                        self.loading_phase = "FAILED"
-                        log_event("TRIAD", f"Failed to load real model {model_id}: {e}", level="ERROR")
-                        raise RuntimeError(f"Unable to load real model {model_id}: {e}") from e
-                finally:
-                    torch.linspace = orig_linspace
-
-            if self.simultaneous_load:
-                log_event("TRIAD", "Allocating VRAM for one shared module (InternVL2-1B)...")
-                # Loading one shared brain to save VRAM on GTX 1050 Ti
-                shared_brain = _load_module()
-                self.left = shared_brain
-                self.right = shared_brain
-                self.colossus = shared_brain
-
-                # InternVL2 Specific Metadata (Required for generation)
-                for mod in [self.left, self.right, self.colossus]:
-                    if hasattr(mod, "img_context_token_id") and mod.img_context_token_id is None:
-                        # InternVL2 typically uses this token for image context
-                        mod.img_context_token_id = self.tokenizer.convert_tokens_to_ids('<IMG_CONTEXT>')
-                        log_event("TRIAD", f"Set img_context_token_id to {mod.img_context_token_id}")
-
-                log_event("TRIAD", "VRAM Allocation Successful")
-            else:
-                # Sequential Load Mode
-                log_event("TRIAD", "Sequential Load Mode (Performance Impact Warning)")
-                shared_brain = _load_module()
-                self.left = shared_brain
-                self.right = shared_brain
-                self.colossus = shared_brain
-
+            self.tokenizer = None
+            self.left = None
+            self.right = None
+            self.colossus = None
             self.loading_phase = "READY"
+            log_event(
+                "TRIAD",
+                f"External local LLM mode active ({self.external_llm_url}); skipping redundant InternVL2-1B CUDA load to preserve GTX 1050 Ti VRAM.",
+            )
+        else:
+            tokenizer_source = self.config.get("tokenizer_path", model_id)
+            model_revision = self.config.get("model_revision") or os.environ.get("IMPRESSIONCORE_MODEL_REVISION") or None
+            trust_remote_code = self._resolve_trust_remote_code(self.config, model_id)
+            load_kwargs: dict[str, Any] = {"trust_remote_code": trust_remote_code}
+            if model_revision:
+                load_kwargs["revision"] = model_revision
+            try:
+                from transformers import AutoProcessor
+                self.processor = AutoProcessor.from_pretrained(model_id, **load_kwargs)
+                if hasattr(self.processor, 'tokenizer'):
+                    self.tokenizer = self.processor.tokenizer
+                else:
+                    self.tokenizer = self.processor
+                log_event("TRIAD", f"Multimodal Processor Loaded for {model_id}")
+            except Exception as e:
+                log_event("TRIAD", f"Processor load failed ({e}), falling back to Tokenizer.", level="WARNING")
+                self.tokenizer = AutoTokenizer.from_pretrained(tokenizer_source)
+                self.processor = None
 
-        except Exception as e:
-                import traceback
-                log_event("TRIAD", f"Model Load Failed: {e}\n{traceback.format_exc()}", level="ERROR")
-                raise e from e
+            if self.tokenizer.pad_token is None:
+                self.tokenizer.pad_token = self.tokenizer.eos_token
+            self.tokenizer.padding_side = 'left' # Critical for generation
+
+            try:
+                # AutoModel is required for InternVL2 (Multimodal)
+                from transformers import AutoModel, BitsAndBytesConfig
+                self.loading_phase = "LOAD_MODEL"
+                log_event("TRIAD", f"Loading {model_id} instances...")
+
+                # Quantization Setup
+                quant_type = self.config.get("quantization", None)
+                bnb_config = None
+                if quant_type == "4bit":
+                    log_event("TRIAD", "Quantization: 4-bit (BitsAndBytes) Enabled")
+                    bnb_config = BitsAndBytesConfig(
+                        load_in_4bit=True,
+                        bnb_4bit_compute_dtype=torch.float16,
+                        bnb_4bit_quant_type="nf4"
+                    )
+
+                def _load_module():
+                    # InternVL2 "meta tensor" fix: Monkeypatch torch.linspace to return CPU tensors
+                    # By using numpy, we bypass torch's meta tensor dispatch completely.
+                    import numpy as np
+                    orig_linspace = torch.linspace
+                    def patched_linspace(start, end, steps, *args, **kwargs):
+                        try:
+                            # Attempt standard (which might fail on meta device)
+                            return orig_linspace(start, end, steps, *args, **kwargs).to("cpu")
+                        except Exception:
+                            # Fallback: Manual calculation on CPU
+                            s = float(start)
+                            e = float(end)
+                            st = int(steps)
+                            if st <= 1:
+                                return torch.tensor([s], device="cpu")
+                            return torch.from_numpy(np.linspace(s, e, st)).to("cpu")
+                    torch.linspace = patched_linspace
+
+                    # Compatibility Patch: InternVLChatModel missing 'all_tied_weights_keys'
+                    # This affects some newer transformers versions with InternVL2-1B
+                    import transformers
+                    if not hasattr(transformers.PreTrainedModel, "all_tied_weights_keys"):
+                        transformers.PreTrainedModel.all_tied_weights_keys = {}
+
+                    try:
+                        try:
+                            with torch.device("cpu"):
+                                model = AutoModel.from_pretrained(
+                                    model_id,
+                                    quantization_config=bnb_config,
+                                    torch_dtype=torch.float16,
+                                    device_map=None,
+                                    low_cpu_mem_usage=False,
+                                    **load_kwargs,
+                                )
+                            return model.to(self.device).eval()
+                        except Exception as e:
+                            self.loading_phase = "FAILED"
+                            log_event("TRIAD", f"Failed to load real model {model_id}: {e}", level="ERROR")
+                            raise RuntimeError(f"Unable to load real model {model_id}: {e}") from e
+                    finally:
+                        torch.linspace = orig_linspace
+
+                if self.simultaneous_load:
+                    log_event("TRIAD", "Allocating VRAM for one shared module (InternVL2-1B)...")
+                    # Loading one shared brain to save VRAM on GTX 1050 Ti
+                    shared_brain = _load_module()
+                    self.left = shared_brain
+                    self.right = shared_brain
+                    self.colossus = shared_brain
+
+                    # InternVL2 Specific Metadata (Required for generation)
+                    for mod in [self.left, self.right, self.colossus]:
+                        if hasattr(mod, "img_context_token_id") and mod.img_context_token_id is None:
+                            # InternVL2 typically uses this token for image context
+                            mod.img_context_token_id = self.tokenizer.convert_tokens_to_ids('<IMG_CONTEXT>')
+                            log_event("TRIAD", f"Set img_context_token_id to {mod.img_context_token_id}")
+
+                    log_event("TRIAD", "VRAM Allocation Successful")
+                else:
+                    # Sequential Load Mode
+                    log_event("TRIAD", "Sequential Load Mode (Performance Impact Warning)")
+                    shared_brain = _load_module()
+                    self.left = shared_brain
+                    self.right = shared_brain
+                    self.colossus = shared_brain
+
+                self.loading_phase = "READY"
+
+            except Exception as e:
+                    import traceback
+                    log_event("TRIAD", f"Model Load Failed: {e}\n{traceback.format_exc()}", level="ERROR")
+                    raise e from e
 
         # Avatar Engine
         self.avatar = AvatarEngine()
@@ -596,62 +612,83 @@ class UnifiedBrainTriad(nn.Module):
             "colossus_output": None
         }
 
-        # 2. Sequential Dispatch (Triple Response)
-        # We serialize these on 4GB hardware to prevent VRAM fragmentation and context-switch overhead.
-        log_event("TRIAD", "Executing Triple Reasoning Flow (Sequential)...")
+        # 2. External Local LLM vs. Sequential PyTorch Triple Flow
+        if getattr(self, "external_llm_mode", False):
+            log_event("TRIAD", f"Delegating turn to external local LLM ({self.external_llm_url})...")
+            hcep_ctx = getattr(self, "current_hcep_prompt", "")
+            system_msg = (
+                "You are ImpressionCore Living Avatar (Colossus Executive Synthesis). "
+                "Respond concisely and helpfully." + hcep_ctx
+            )
+            messages: list[dict[str, str]] = [{"role": "system", "content": system_msg}]
+            if history:
+                for msg in history[-10:]:
+                    messages.append({
+                        "role": str(msg.get("role", "user")),
+                        "content": str(msg.get("content", "")),
+                    })
+            messages.append({"role": "user", "content": prompt})
+            resp_left = "[External CUDA LLM Mode]"
+            resp_right = "[External CUDA LLM Mode]"
+            resp_colossus = self._call_external_llm(messages, temperature=0.6, max_tokens=256)
+            trace_data["left"] = resp_left
+            trace_data["right"] = resp_right
+            trace_data["colossus_input"] = prompt
+            trace_data["colossus_output"] = resp_colossus
+        else:
+            log_event("TRIAD", "Executing Triple Reasoning Flow (Sequential)...")
 
-        if temporal_summary is not None:
-             log_event("TRIAD", "Hemispheres aware of temporal visual history.")
+            if temporal_summary is not None:
+                 log_event("TRIAD", "Hemispheres aware of temporal visual history.")
 
-        # Left Brain (Logic)
-        resp_left = _generate_module(
-            self.left, "Left", 0.7,
-            "You are the Logical/Analytic hemisphere. Reasoning step-by-step.",
-            vision_frames, history=history, max_tokens=60
-        )
+            # Left Brain (Logic)
+            resp_left = _generate_module(
+                self.left, "Left", 0.7,
+                "You are the Logical/Analytic hemisphere. Reasoning step-by-step.",
+                vision_frames, history=history, max_tokens=60
+            )
 
-        # Right Brain (Creative)
-        resp_right = _generate_module(
-            self.right, "Right", 0.95,
-            "You are the Creative/Associative hemisphere. Thinking outside the box. You have a Mind's Eye: use (GENERATE-IMAGE \"description\") to visualize complex or abstract concepts.",
-            vision_frames, history=history, max_tokens=60
-        )
+            # Right Brain (Creative)
+            resp_right = _generate_module(
+                self.right, "Right", 0.95,
+                "You are the Creative/Associative hemisphere. Thinking outside the box. You have a Mind's Eye: use (GENERATE-IMAGE \"description\") to visualize complex or abstract concepts.",
+                vision_frames, history=history, max_tokens=60
+            )
 
-        trace_data["left"] = resp_left
-        trace_data["right"] = resp_right
+            trace_data["left"] = resp_left
+            trace_data["right"] = resp_right
 
-        # 3. Colossus Aggregation (Sequential)
-        # Verify inputs prevent hallucination
-        log_event("TRIAD", "Synthesizing Left/Right outputs via Colossus...")
+            # 3. Colossus Aggregation (Sequential)
+            # Verify inputs prevent hallucination
+            log_event("TRIAD", "Synthesizing Left/Right outputs via Colossus...")
 
-        # Long-Term Memory Integration: Get summary of recent session history
-        memory_summary = self.nexus.execute("(MEMORY-SUMMARY)")
-        hcep_ctx = getattr(self, "current_hcep_prompt", "")
+            # Long-Term Memory Integration: Get summary of recent session history
+            memory_summary = self.nexus.execute("(MEMORY-SUMMARY)")
+            hcep_ctx = getattr(self, "current_hcep_prompt", "")
 
-        COLOSSUS_ROLE = f"You are Colossus, the executive controller. {memory_summary}{hcep_ctx}\nSynthesize internal thoughts into a single response. You can trigger the Mind's Eye using (GENERATE-IMAGE \"description\") if the creative hemisphere suggests it or if a visual asset is needed."
-        COLOSSUS_CONTEXT = f"User Input: {prompt}\n\n[Internal Thought A (Logic)]: {resp_left}\n\n[Internal Thought B (Intuition)]: {resp_right}\n\nSynthesized Response:"
+            COLOSSUS_ROLE = f"You are Colossus, the executive controller. {memory_summary}{hcep_ctx}\nSynthesize internal thoughts into a single response. You can trigger the Mind's Eye using (GENERATE-IMAGE \"description\") if the creative hemisphere suggests it or if a visual asset is needed."
+            COLOSSUS_CONTEXT = f"User Input: {prompt}\n\n[Internal Thought A (Logic)]: {resp_left}\n\n[Internal Thought B (Intuition)]: {resp_right}\n\nSynthesized Response:"
 
-        # Colossus sees the *synthesis* prompt, not just the raw user prompt
-        # We pass the synthesis context as the 'prompt' argument to _generate_module
-        resp_colossus = _generate_module(self.colossus, "Colossus", 0.5, COLOSSUS_ROLE, vision_frames, prompt=COLOSSUS_CONTEXT)
+            # Colossus sees the *synthesis* prompt, not just the raw user prompt
+            # We pass the synthesis context as the 'prompt' argument to _generate_module
+            resp_colossus = _generate_module(self.colossus, "Colossus", 0.5, COLOSSUS_ROLE, vision_frames, prompt=COLOSSUS_CONTEXT)
 
-        # --- Strict Output Cleaning ---
-        # 1. Identify "Synthesized Response:" marker
-        if "Synthesized Response:" in resp_colossus:
-            resp_colossus = resp_colossus.split("Synthesized Response:")[-1].strip()
+            # --- Strict Output Cleaning ---
+            # 1. Identify "Synthesized Response:" marker
+            if "Synthesized Response:" in resp_colossus:
+                resp_colossus = resp_colossus.split("Synthesized Response:")[-1].strip()
 
-        # 2. Remove any leaked [Internal Thought ...] blocks
-        # Pattern: [Internal Thought ...]: ... (until newline or end)
-        import re
-        resp_colossus = re.sub(r"\[Internal Thought.*?\]:.*?(?=\n|$)", "", resp_colossus, flags=re.IGNORECASE)
-        resp_colossus = re.sub(r"\[Internal Thought.*?\]", "", resp_colossus, flags=re.IGNORECASE) # Catch leftovers
+            # 2. Remove any leaked [Internal Thought ...] blocks
+            # Pattern: [Internal Thought ...]: ... (until newline or end)
+            resp_colossus = re.sub(r"\[Internal Thought.*?\]:.*?(?=\n|$)", "", resp_colossus, flags=re.IGNORECASE)
+            resp_colossus = re.sub(r"\[Internal Thought.*?\]", "", resp_colossus, flags=re.IGNORECASE) # Catch leftovers
 
-        # 3. Final whitespace cleanup
-        resp_colossus = resp_colossus.strip()
-        # ------------------------------
+            # 3. Final whitespace cleanup
+            resp_colossus = resp_colossus.strip()
+            # ------------------------------
 
-        trace_data["colossus_input"] = COLOSSUS_CONTEXT
-        trace_data["colossus_output"] = resp_colossus
+            trace_data["colossus_input"] = COLOSSUS_CONTEXT
+            trace_data["colossus_output"] = resp_colossus
 
         # Save Trace
         try:
@@ -803,10 +840,52 @@ class UnifiedBrainTriad(nn.Module):
             temperature=temperature, max_tokens=max_tokens
         )
 
+    def _call_external_llm(
+        self,
+        messages: list[dict[str, str]],
+        temperature: float = 0.6,
+        max_tokens: int = 256,
+    ) -> str:
+        """Delegate OpenAI-compatible chat completion directly to local llama-server / Ollama (bypassing HTTP proxies)."""
+        endpoint = f"{self.external_llm_url}/v1/chat/completions"
+        payload = {
+            "model": self.external_llm_model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": False,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=30.0) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        choices = body.get("choices") or []
+        if not choices:
+            raise RuntimeError("External LLM returned empty choices")
+        content = str(choices[0].get("message", {}).get("content", ""))
+        content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
+        return content
+
     def _query_hemisphere(self, module, name: str, prompt: str, role_prompt: str,
                           temperature: float, max_tokens: int) -> str:
         """Internal method for querying a specific hemisphere (RLM interface)."""
         log_event("NEXUS", f"Querying {name} (temp={temperature}): {prompt[:50]}...")
+        if getattr(self, "external_llm_mode", False):
+            try:
+                return self._call_external_llm(
+                    [{"role": "system", "content": role_prompt}, {"role": "user", "content": prompt}],
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                )
+            except Exception as e:
+                log_event("NEXUS", f"{name} External Query Failed: {e}", level="ERROR")
+                return f"[Error in {name}: {e}]"
 
         try:
             # Construct InternVL2-compatible prompt
@@ -862,6 +941,36 @@ class UnifiedBrainTriad(nn.Module):
     def get_model_status(self):
         """Returns metadata about the active model and configuration."""
         import torch
+        if getattr(self, "external_llm_mode", False):
+            ready = self.loading_phase == "READY"
+            phase = self.loading_phase
+            vram_alloc = torch.cuda.memory_allocated() / 1e9 if torch.cuda.is_available() else 0
+            vram_res = torch.cuda.memory_reserved() / 1e9 if torch.cuda.is_available() else 0
+            agents = {
+                "left_hemisphere": {"role": "Logic/Analysis", "model": "External CUDA (llama-server)", "status": "ACTIVE" if ready else phase},
+                "right_hemisphere": {"role": "Creative/Visual", "model": "External CUDA (llama-server)", "status": "ACTIVE" if ready else phase},
+                "colossus_cortex": {"role": "Executive/Synthesis", "model": "External CUDA (llama-server)", "status": "ACTIVE" if ready else phase},
+            }
+            return {
+                "model_name": f"{self.external_llm_model} (external llama-server)",
+                "quantization": "GGUF-Q4_K_M",
+                "device": str(self.device) + (f" ({torch.cuda.get_device_name(0)})" if torch.cuda.is_available() else ""),
+                "simultaneous_load": False,
+                "vram_allocated_gb": vram_alloc,
+                "vram_reserved_gb": vram_res,
+                "agents": agents,
+                "temperatures": {"left": 0.7, "right": 0.95, "colossus": 0.5},
+                "status": "NOMINAL" if ready else "UNAVAILABLE",
+                "llm_loaded": ready,
+                "model_kind": "external_local_llm",
+                "implementation": "LlamaServerExternalBackend",
+                "parameter_count": None,
+                "dtype": "q4_k_m",
+                "native_impressioncore": False,
+                "loading_phase": phase,
+                "external_llm_url": self.external_llm_url,
+            }
+
         model_id = self.config.get("model_id") or self.config.get("model_path") or "OpenGVLab/InternVL2-1B"
         quantization = self.config.get("quantization", "None")
         modules = [getattr(self, name, None) for name in ("left", "right", "colossus")]

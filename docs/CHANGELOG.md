@@ -6,6 +6,15 @@ This file is a mirror. Canonical changelog: docs/reference/CHANGELOG.md.
 Sync policy: docs/process/DOCUMENTATION_CANONICALIZATION_PLAN_20260718.md.
 
 
+## [1.0.10] - 2026-12-10
+
+See the [canonical changelog](reference/CHANGELOG.md#1010---2026-12-10) and
+[Living Avatar Run & Test Guide](user/LIVING_AVATAR_RUN_AND_TEST_GUIDE.md#5-workstation-hardware--vram-budget-profile)
+for the `orbcloud_vision.py` `ZeroDivisionError` fix + `2.0 s` CPU face-recognition throttle,
+`IMPRESSIONCORE_EXTERNAL_LLM=1` CUDA VRAM offload, single CPU `VectorMemoryConnector` reuse,
+`ruff check` **0 errors**, and **52/52** passing tests.
+
+
 ## [1.0.9] - 2026-12-10
 
 See the [canonical changelog](reference/CHANGELOG.md#109---2026-12-10) and

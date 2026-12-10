@@ -430,30 +430,45 @@ def _start_llm_if_needed(
                 return False, llama_proc
             status = _http_status("http://127.0.0.1:8081/health", timeout=1.0)
             if status == 200:
+                base_env.setdefault("IMPRESSIONCORE_EXTERNAL_LLM", "1")
+                base_env.setdefault("IMPRESSIONCORE_EXTERNAL_LLM_URL", "http://127.0.0.1:8081")
+                base_env.setdefault("IMPRESSIONCORE_EXTERNAL_LLM_MODEL", "Qwen3-1.7B-Q4_K_M")
+                base_env.setdefault("IMPRESSIONCORE_EMBEDDING_DEVICE", "cpu")
                 tracer.log(
                     "INFO",
                     "llm_health",
-                    "llama-server is healthy on http://127.0.0.1:8081/health",
+                    "llama-server is healthy on http://127.0.0.1:8081/health; external local LLM delegation enabled (IMPRESSIONCORE_EXTERNAL_LLM=1) to preserve ~2.0 GB VRAM",
                     event="llm_ready",
-                    data={"provider": "llama-server", "url": "http://127.0.0.1:8081/health", "status": 200},
+                    data={"provider": "llama-server", "url": "http://127.0.0.1:8081/health", "status": 200, "external_llm": True},
                 )
                 return True, llama_proc
             time.sleep(0.5)
 
+        base_env.setdefault("IMPRESSIONCORE_EXTERNAL_LLM", "1")
+        base_env.setdefault("IMPRESSIONCORE_EXTERNAL_LLM_URL", "http://127.0.0.1:8081")
+        base_env.setdefault("IMPRESSIONCORE_EXTERNAL_LLM_MODEL", "Qwen3-1.7B-Q4_K_M")
+        base_env.setdefault("IMPRESSIONCORE_EMBEDDING_DEVICE", "cpu")
         tracer.log(
             "WARN",
             "llm_health",
-            "llama-server did not return 200 within 30s; continuing startup while it warms up",
+            "llama-server did not return 200 within 30s; continuing startup while it warms up (IMPRESSIONCORE_EXTERNAL_LLM=1)",
             event="llm_warmup_timeout",
         )
         return True, llama_proc
 
     if llama_up:
-        tracer.log("INFO", "llm_health", "Existing llama-server detected on 127.0.0.1:8081", event="llm_existing", data={"port": 8081})
+        base_env.setdefault("IMPRESSIONCORE_EXTERNAL_LLM", "1")
+        base_env.setdefault("IMPRESSIONCORE_EXTERNAL_LLM_URL", "http://127.0.0.1:8081")
+        base_env.setdefault("IMPRESSIONCORE_EXTERNAL_LLM_MODEL", "Qwen3-1.7B-Q4_K_M")
+        base_env.setdefault("IMPRESSIONCORE_EMBEDDING_DEVICE", "cpu")
+        tracer.log("INFO", "llm_health", "Existing llama-server detected on 127.0.0.1:8081 (IMPRESSIONCORE_EXTERNAL_LLM=1)", event="llm_existing", data={"port": 8081})
         return True, None
 
     if ollama_up:
-        tracer.log("INFO", "llm_health", "Existing Ollama server detected on 127.0.0.1:11434", event="llm_existing", data={"port": 11434})
+        base_env.setdefault("IMPRESSIONCORE_EXTERNAL_LLM", "1")
+        base_env.setdefault("IMPRESSIONCORE_EXTERNAL_LLM_URL", "http://127.0.0.1:11434")
+        base_env.setdefault("IMPRESSIONCORE_EMBEDDING_DEVICE", "cpu")
+        tracer.log("INFO", "llm_health", "Existing Ollama server detected on 127.0.0.1:11434 (IMPRESSIONCORE_EXTERNAL_LLM=1)", event="llm_existing", data={"port": 11434})
         return True, None
 
     ollama_exe = shutil.which("ollama")
@@ -461,6 +476,9 @@ def _start_llm_if_needed(
         ollama_proc = ManagedProcess("ollama", [ollama_exe, "serve"], ROOT, base_env, tracer, critical=False)
         managed.append(ollama_proc)
         time.sleep(2.0)
+        base_env.setdefault("IMPRESSIONCORE_EXTERNAL_LLM", "1")
+        base_env.setdefault("IMPRESSIONCORE_EXTERNAL_LLM_URL", "http://127.0.0.1:11434")
+        base_env.setdefault("IMPRESSIONCORE_EMBEDDING_DEVICE", "cpu")
         return True, None
 
     tracer.log(

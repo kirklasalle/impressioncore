@@ -13,6 +13,15 @@
 # Changelog
 
 
+## [1.0.10] - 2026-12-10
+
+### Kinect FPS Recovery & GTX 1050 Ti VRAM Offload Optimization
+
+- **Kinect HCEP Depth Guard & Recognition Throttle (`src/orchestrator/orbcloud_vision.py`):** Clamped zero/near-zero Kinect depth `fz` in `_buffer_loop` and `_update_hcep` (`max(abs(float(fz)), 0.3)`) to stop per-frame `ZeroDivisionError` tracebacks; throttled synchronous CPU `face_recognition` + emotion + liveness checks to a `2.0 s` interval with cached metadata propagation across intermediate frames to eliminate the `~435 ms/frame` pipeline stall.
+- **External Local LLM Delegation & CPU Embedding Reuse (`src/orchestrator/unified_triad.py`, `src/orchestrator/vector_connector.py`, `src/interfaces/triad_api.py`, `src/dev_tools/scripts/launch_living_avatar.py`):** Added `IMPRESSIONCORE_EXTERNAL_LLM=1` delegation to local `llama-server` (`8081`) / Ollama (`11434`) via proxy-bypassing `_call_external_llm()`, skipping duplicate FP16 `InternVL2-1B` VRAM loading (`~1.9 GB`); defaulted `VectorMemoryConnector` embeddings to `cpu` (`IMPRESSIONCORE_EMBEDDING_DEVICE=cpu`); reused the existing `get_vector_provider()` instance in `triad_api.py` instead of instantiating a second `SentenceTransformer`.
+- **Verification:** Added `src/tests/core/test_fps_and_vram_optimization.py` (`3 passed`), verified **52 passed** across Phase 0–6 + launcher + FPS/VRAM suites, and `ruff check` **0 errors**.
+
+
 ## [1.0.9] - 2026-12-10
 
 ### Crash-Proof Living Avatar Launcher & Persistent JSONL Logtracing

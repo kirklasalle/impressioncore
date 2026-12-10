@@ -170,10 +170,22 @@ def initialize_runtime() -> None:
         api_state.runtime_startup.update(phase="FAILED", error=str(e))
         return
 
-    # New Vector Connector
+    # Reuse VectorMemoryConnector registered by wire_agent0core to avoid double loading
     try:
-        from src.orchestrator.vector_connector import VectorMemoryConnector
-        api_state.vector_memory = VectorMemoryConnector()
+        existing_vec = None
+        try:
+            from agent0core.integrations.impressioncore import get_vector_provider
+
+            existing_vec = get_vector_provider()
+        except ImportError:
+            existing_vec = None
+
+        if existing_vec is not None:
+            api_state.vector_memory = existing_vec
+        else:
+            from src.orchestrator.vector_connector import VectorMemoryConnector
+
+            api_state.vector_memory = VectorMemoryConnector()
     except Exception as e:
         log_event("API", f"Vector Memory Init Failed: {e}", level="WARNING")
         api_state.vector_memory = None
