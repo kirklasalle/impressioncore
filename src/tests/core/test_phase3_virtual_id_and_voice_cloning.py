@@ -116,7 +116,7 @@ def test_biometric_encoders_face_and_voice():
 
     vp_self = voice_enc.encode_pcm16(pcm_self.tobytes())
     vp_other = voice_enc.encode_pcm16(pcm_other.tobytes())
-    assert vp_self["dim"] == 192
+    assert vp_self["dim"] in {192, 256}
     assert cosine_similarity(vp_self["embedding"], vp_self["embedding"]) == pytest.approx(1.0, abs=1e-4)
     assert cosine_similarity(vp_self["embedding"], vp_other["embedding"]) < 0.85
 

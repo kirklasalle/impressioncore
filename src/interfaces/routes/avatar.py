@@ -8,9 +8,11 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 
 from src.interfaces import api_state
+from src.interfaces.routes.identity import _resolve_live_sensor_media
 from src.orchestrator.kinect_fusion_adapter import KinectFusionAdapter
 from src.orchestrator.living_avatar_controller import LivingAvatarController
 from src.orchestrator.system_logger import log_event
@@ -52,6 +54,11 @@ class FusionCaptureRequest(BaseModel):
     source: str = "kinect_fusion"
     mesh_vertices: list[list[float]] | None = None
     head_pose: dict[str, float] | None = None
+
+
+class PhotorealReferenceRequest(BaseModel):
+    image_b64: str | None = None
+    use_live_sensor: bool = False
 
 
 @router.get("/v1/avatar/state")
@@ -103,6 +110,63 @@ async def capture_fusion_head(req: FusionCaptureRequest | None = None) -> dict[s
     )
     ctrl.latest_state.fusion_mesh_url = result["mesh_url"]
     return result
+
+
+@router.post("/v1/avatar/photoreal/reference")
+async def set_photoreal_reference(req: PhotorealReferenceRequest | None = None) -> dict[str, Any]:
+    """Register a portrait frame (base64 or active camera/Kinect buffer) for Mode B live video."""
+    ctrl = get_living_avatar_controller()
+    payload = req or PhotorealReferenceRequest()
+    try:
+        if payload.image_b64:
+            info = ctrl.video_worker.set_reference_b64(payload.image_b64)
+        elif payload.use_live_sensor:
+            live_img, _ = _resolve_live_sensor_media()
+            if live_img is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Live vision capture is not active or has no buffered camera frame.",
+                )
+            info = ctrl.video_worker.set_reference_image(live_img)
+        else:
+            raise HTTPException(status_code=400, detail="Provide image_b64 or use_live_sensor=true")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    ctrl.set_avatar_mode("photoreal", allow_video=True)
+    return {"status": "OK", "photoreal": info, "mode": ctrl.get_mode_summary()}
+
+
+@router.get("/v1/avatar/video/frame")
+async def get_photoreal_video_frame() -> Response:
+    """Render one Mode B photorealistic JPEG frame driven by current pose/visemes/blinks."""
+    ctrl = get_living_avatar_controller()
+    state = ctrl.step()
+    jpeg_bytes = ctrl.video_worker.render_jpeg(state)
+    return Response(content=jpeg_bytes, media_type="image/jpeg")
+
+
+@router.get("/v1/avatar/video/stream")
+async def stream_photoreal_video() -> StreamingResponse:
+    """Stream 20 FPS MJPEG Mode B photorealistic avatar video."""
+    ctrl = get_living_avatar_controller()
+
+    async def _frames():
+        while True:
+            state = ctrl.step(dt=0.05)
+            jpeg = await asyncio.to_thread(ctrl.video_worker.render_jpeg, state)
+            yield (
+                b"--frame\r\nContent-Type: image/jpeg\r\n"
+                + f"Content-Length: {len(jpeg)}\r\n\r\n".encode("ascii")
+                + jpeg
+                + b"\r\n"
+            )
+            await asyncio.sleep(0.05)
+
+    return StreamingResponse(
+        _frames(),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+    )
 
 
 @router.get("/v1/avatar/robotics/telemetry")

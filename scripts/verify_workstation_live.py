@@ -189,26 +189,64 @@ def probe_piper_tts() -> dict[str, object]:
     from src.intelligence.tts_service import TTSService
 
     vram_before = _nvidia_smi_snapshot().get("used_mib")
-    tts = TTSService()
-    t0 = time.perf_counter()
-    out = tts.synthesize_chunk(
-        "ImpressionCore workstation verification complete.",
-        allow_pyttsx3=False,
-    )
-    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    tts = TTSService(persistent_piper=True)
+    try:
+        t0 = time.perf_counter()
+        _ = tts.synthesize_chunk("ImpressionCore workstation warmup complete.", allow_pyttsx3=False)
+        cold_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+        t1 = time.perf_counter()
+        out2 = tts.synthesize_chunk("Persistent zero VRAM Piper synthesis is online.", allow_pyttsx3=False)
+        warm_ms = round((time.perf_counter() - t1) * 1000.0, 2)
+    finally:
+        tts.close()
     vram_after = _nvidia_smi_snapshot().get("used_mib")
     return {
         "active_backend": tts.active_backend_name(),
         "piper_bin": tts.piper_bin,
         "piper_model": tts.piper_model,
-        "synth_backend_used": out["backend"],
-        "synth_wall_ms": elapsed_ms,
-        "sample_rate": out["sample_rate"],
-        "duration_ms": out["duration_ms"],
-        "wav_bytes": len(out["audio_bytes"]),
-        "viseme_count": len(out["visemes"]),
+        "synth_backend_used": out2["backend"],
+        "cold_synth_wall_ms": cold_ms,
+        "warm_synth_wall_ms": warm_ms,
+        "sample_rate": out2["sample_rate"],
+        "duration_ms": out2["duration_ms"],
+        "wav_bytes": len(out2["audio_bytes"]),
+        "viseme_count": len(out2["visemes"]),
         "vram_before_mib": vram_before,
         "vram_after_mib": vram_after,
+    }
+
+
+def probe_biometrics_and_photoreal() -> dict[str, object]:
+    import numpy as np
+
+    from src.vision.biometric_encoders import FaceBiometricEncoder, VoiceprintEncoder
+    from src.vision.photoreal_video_worker import PhotorealVideoWorker
+
+    t0 = time.perf_counter()
+    face_enc = FaceBiometricEncoder()
+    voice_enc = VoiceprintEncoder()
+    face_img = np.full((128, 128, 3), 120, dtype=np.uint8)
+    face_out = face_enc.encode(face_img)
+    pcm = (np.sin(np.linspace(0, 60.0, 16000)) * 12000).astype(np.int16).tobytes()
+    voice_out = voice_enc.encode_pcm16(pcm)
+    bio_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    worker = PhotorealVideoWorker()
+    worker.set_reference_image(face_img)
+    r0 = time.perf_counter()
+    jpg = worker.render_jpeg({"head_pose": {"yaw": 4.0}, "blendshapes": {"jawOpen": 0.6}, "gaze": {"blink": 0.1}})
+    render_ms = round((time.perf_counter() - r0) * 1000.0, 2)
+
+    return {
+        "face_backend": face_out["backend"],
+        "face_dim": face_out["dim"],
+        "voice_backend": voice_out["backend"],
+        "voice_dim": voice_out["dim"],
+        "biometric_cpu_ms": bio_ms,
+        "photoreal_backend": worker.active_backend(),
+        "photoreal_render_ms": render_ms,
+        "photoreal_jpeg_bytes": len(jpg),
     }
 
 
@@ -311,6 +349,7 @@ def main() -> int:
         "gpu_display": probe_gpu_and_display(),
         "kinect_v1": probe_kinect_live(),
         "piper_tts": probe_piper_tts(),
+        "biometrics_and_photoreal": probe_biometrics_and_photoreal(),
         "llms": asyncio.run(probe_llms()),
     }
     sys.stdout.write(json.dumps(summary, indent=2, default=str) + "\n")

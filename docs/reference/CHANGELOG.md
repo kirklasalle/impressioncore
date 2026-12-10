@@ -13,6 +13,18 @@
 # Changelog
 
 
+## [1.0.7] - 2026-12-10
+
+### Phase 6 Production Polish & Workstation Runtime Provisioning
+
+- **Kinect v1 4-Mic Auto-Init (`src/orchestrator/kinect_connector.py`):** Added `NUI_INITIALIZE_FLAG_USES_AUDIO = 0x10000000` (`Full (C+D+S+A)` primary init with automatic fallbacks), bound `InitAudioCapture(c_void_p)` / `ShutdownAudioCapture()`, initialized `INuiAudioBeam + DMO AEC` automatically on open, and enforced audio teardown prior to `NuiShutdown()`.
+- **Persistent Warm Piper TTS & Local Runtime Polish (`src/intelligence/tts_service.py`, `agent0core/core/llm_backend.py`, `agent0core/core/llama_cpp_supervisor.py`):** Added lock-guarded persistent `--json-input` Piper stdio worker with bounded stdout reader queue and `atexit` cleanup (`151–323 ms` warm CPU synthesis vs `846.9 ms` cold, **`0 MiB` VRAM**); fixed `LlamaCppSupervisor` ready-line matching (`listening on http`), added `enable_thinking: False` handling for `LlamaCppBackend`, and added `OllamaBackend.list_models()`.
+- **SOTA Biometric ONNX Weights (`src/vision/biometric_encoders.py`):** Installed InsightFace `w600k_mbf.onnx` (512-D) and WeSpeaker `voxceleb_resnet34_LM.onnx` (256-D, dynamic 80-mel input adaptation) in gitignored `static/biometrics/` with automatic `CPUExecutionProvider` discovery (`243.8 ms` combined encode, **`0 MiB` VRAM**).
+- **Mode B Photoreal Video & Lip-Sync (`src/vision/photoreal_video_worker.py`, `living_avatar_controller.py`, `routes/avatar.py`, `LivingAvatarCanvas.jsx`):** Added `PhotorealVideoWorker` (`photoreal_portrait_cpu` @ `7.65 ms/frame` JPEG render + VRAM-guarded `MuseTalk` detection), `POST /v1/avatar/photoreal/reference`, `GET /v1/avatar/video/frame`, `GET /v1/avatar/video/stream`, and live Mode B portrait capture + MJPEG streaming in UI.
+- **Turnkey GCP Voice & LoRA Studio (`src/interfaces/routes/lora.py`, `triad_api.py`, `VirtualIdVoiceModal.jsx`):** Added `/v1/lora/*` REST endpoints (`status`, `sample`, `gcp/plan`, `register`) enforcing `SAFE_LLM_NEXUS_COMMANDS` + Law 8 neutrality, integrated **Tab 3: Persona & LoRA Studio**, and added a **20-prompt phonetically balanced voice calibration deck** to Sovereign Voice Studio.
+- **Verification & Live Benchmarks:** Added Section 13 in `docs/architecture/FULL_DUPLEX_LIVING_AVATAR_RD_2026.md`, `scripts/verify_workstation_live.py`, and `src/tests/core/test_phase6_production_polish.py` (**37 passed** across Phase 0–6 suites, **634 passed** in `src/tests/core/`, **0** ruff/ESLint errors, clean `vite v5.4.21` build across **1417 modules**).
+
+
 ## [1.0.6] - 2026-12-09
 
 ### End-to-End Frontend, Live Sensor/Viseme Bridge & Sovereign Virtual ID Studio (Phase 5)

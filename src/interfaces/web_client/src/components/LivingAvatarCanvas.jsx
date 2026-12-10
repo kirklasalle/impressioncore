@@ -258,8 +258,29 @@ export default function LivingAvatarCanvas({
         }
     };
 
+    const handleCapturePortrait = async () => {
+        try {
+            const resp = await fetch('/v1/avatar/photoreal/reference', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ use_live_sensor: true }),
+            });
+            const data = await resp.json();
+            if (!resp.ok) {
+                setStatusNote(data?.detail || `Portrait capture failed (${resp.status})`);
+                return;
+            }
+            setStatusNote(`Portrait ready (${data?.photoreal?.active_backend || 'photoreal'})`);
+        } catch (err) {
+            setStatusNote(String(err?.message || err));
+        }
+    };
+
     const activeMode = avatarState?.avatar_mode || '3d_twin';
     const backend = avatarState?.renderer_backend || 'webgl_3d_twin';
+    const showPhotorealStream =
+        activeMode === 'photoreal' &&
+        (backend === 'photoreal_portrait_cpu' || backend === 'musetalk_video');
     const vramCeiling = Number(avatarState?.vram_ceiling_gb ?? 3.0);
     const vramUsed = Number(avatarState?.vram_used_gb ?? 0.0);
     const canvasW = compact ? 320 : 360;
@@ -312,9 +333,25 @@ export default function LivingAvatarCanvas({
                     >
                         Scan ID
                     </button>
+                    <button
+                        type="button"
+                        onClick={handleCapturePortrait}
+                        className="rounded border border-emerald-500/60 px-1.5 py-0.5 text-emerald-300 hover:bg-emerald-950"
+                    >
+                        Portrait
+                    </button>
                 </div>
             </div>
-            <canvas ref={canvasRef} width={canvasW} height={canvasH} className="w-full rounded bg-slate-900/70" />
+            {showPhotorealStream ? (
+                <img
+                    src="/v1/avatar/video/stream"
+                    alt="Mode B Photoreal Living Avatar"
+                    style={{ width: canvasW, height: canvasH }}
+                    className="w-full rounded bg-slate-900/70 object-contain"
+                />
+            ) : (
+                <canvas ref={canvasRef} width={canvasW} height={canvasH} className="w-full rounded bg-slate-900/70" />
+            )}
             <div className="mt-1.5 flex flex-wrap items-center justify-between gap-1 font-mono text-[10px] text-slate-400">
                 <span>
                     {avatarState?.gaze?.cognitive_state || 'ATTENTIVE'}

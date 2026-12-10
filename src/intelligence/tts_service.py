@@ -1,15 +1,22 @@
 
+import atexit
 import base64
+import contextlib
 import io
+import json
 import logging
 import math
 import os
+import queue
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 import wave
+import weakref
 from pathlib import Path
 from typing import Any
 
@@ -95,7 +102,7 @@ def _wav_metadata(wav_bytes: bytes) -> tuple[int, float]:
 class TTSService:
     """Zero-VRAM-first speech synthesis with Piper/Kokoro/pyttsx3/fallback and visemes."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, persistent_piper: bool = True) -> None:
         self.logger = logging.getLogger("TTSService")
         project_root = Path(__file__).resolve().parents[2]
         self.output_dir = str(project_root / "static" / "audio_cache")
@@ -122,6 +129,14 @@ class TTSService:
         self.kokoro_model = os.environ.get("IMPRESSIONCORE_KOKORO_MODEL", "").strip()
         self.kokoro_voices = os.environ.get("IMPRESSIONCORE_KOKORO_VOICES", "").strip()
         self._kokoro_engine = None
+        self.persistent_piper = bool(persistent_piper)
+        self._piper_lock = threading.Lock()
+        self._piper_proc: subprocess.Popen[str] | None = None
+        self._piper_proc_key: tuple[str, str] | None = None
+        self._piper_stdout_q: queue.Queue[str] | None = None
+        self._piper_reader_thread: threading.Thread | None = None
+        self_ref = weakref.ref(self)
+        atexit.register(lambda ref=self_ref: ref().close() if ref() is not None else None)
 
     def active_backend_name(self) -> str:
         if self.piper_bin and self.piper_model and os.path.exists(self.piper_model):
@@ -135,6 +150,94 @@ class TTSService:
         except Exception:
             return "pcm_fallback"
 
+    def close(self) -> None:
+        """Terminate any persistent warm Piper TTS subprocess cleanly."""
+        with self._piper_lock:
+            self._terminate_piper_worker_locked()
+
+    def _terminate_piper_worker_locked(self) -> None:
+        proc = self._piper_proc
+        self._piper_proc = None
+        self._piper_proc_key = None
+        self._piper_stdout_q = None
+        self._piper_reader_thread = None
+        if proc is not None:
+            if proc.stdin:
+                with contextlib.suppress(Exception):
+                    proc.stdin.close()
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2)
+                except Exception:
+                    with contextlib.suppress(Exception):
+                        proc.kill()
+
+    def _ensure_piper_worker_locked(self) -> tuple[subprocess.Popen[str], queue.Queue[str]]:
+        key = (str(self.piper_bin), str(self.piper_model))
+        if (
+            self._piper_proc is not None
+            and self._piper_proc_key == key
+            and self._piper_proc.poll() is None
+            and self._piper_stdout_q is not None
+        ):
+            return self._piper_proc, self._piper_stdout_q
+
+        self._terminate_piper_worker_locked()
+        startupinfo = None
+        if sys.platform == "win32":
+            startupinfo = subprocess.STARTUPINFO()
+            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            startupinfo.wShowWindow = subprocess.SW_HIDE
+
+        cmd = [self.piper_bin, "--model", self.piper_model, "--json-input", "--quiet"]
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            bufsize=1,
+            shell=False,
+            startupinfo=startupinfo,
+        )
+        out_q: queue.Queue[str] = queue.Queue()
+
+        def _reader() -> None:
+            assert proc.stdout is not None
+            for line in iter(proc.stdout.readline, ""):
+                stripped = line.strip()
+                if stripped:
+                    out_q.put(stripped)
+
+        reader = threading.Thread(target=_reader, daemon=True)
+        reader.start()
+        self._piper_proc = proc
+        self._piper_proc_key = key
+        self._piper_stdout_q = out_q
+        self._piper_reader_thread = reader
+        return proc, out_q
+
+    def _synthesize_piper_persistent(self, text: str, tmp_path: str) -> bytes | None:
+        with self._piper_lock:
+            try:
+                proc, out_q = self._ensure_piper_worker_locked()
+                if proc.stdin is None:
+                    raise RuntimeError("Piper stdin unavailable")
+                while not out_q.empty():
+                    out_q.get_nowait()
+                payload = json.dumps({"text": text, "output_file": tmp_path})
+                proc.stdin.write(payload + "\n")
+                proc.stdin.flush()
+                _ = out_q.get(timeout=15.0)
+                if os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 44:
+                    return Path(tmp_path).read_bytes()
+            except Exception as exc:
+                self.logger.warning("Persistent Piper synthesis fallback triggered: %s", exc)
+                self._terminate_piper_worker_locked()
+        return None
+
     def _synthesize_piper(self, text: str) -> bytes | None:
         if not (self.piper_bin and self.piper_model and os.path.exists(self.piper_model)):
             return None
@@ -142,6 +245,10 @@ class TTSService:
         try:
             with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
                 tmp_path = tmp.name
+            if self.persistent_piper and os.path.isfile(self.piper_bin):
+                warm_bytes = self._synthesize_piper_persistent(text, tmp_path)
+                if warm_bytes is not None:
+                    return warm_bytes
             proc = subprocess.run(
                 [self.piper_bin, "--model", self.piper_model, "--output_file", tmp_path],
                 input=text.encode("utf-8"),

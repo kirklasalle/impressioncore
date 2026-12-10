@@ -10,6 +10,7 @@ from typing import Any
 from src.orchestrator.kinect_fusion_adapter import KinectFusionAdapter
 from src.orchestrator.runtime_mode_controller import RuntimeModeController
 from src.vision.hcep import HCEPAnalyzer
+from src.vision.photoreal_video_worker import PhotorealVideoWorker
 from src.vision.sensor_provider import SensorFrame, SensorProviderManager, empty_arkit_52
 from src.vision.true_gaze import TrueGazeSolver
 
@@ -98,6 +99,7 @@ class LivingAvatarController:
         fusion_adapter: KinectFusionAdapter | None = None,
         true_gaze: TrueGazeSolver | None = None,
         hcep_analyzer: HCEPAnalyzer | None = None,
+        video_worker: PhotorealVideoWorker | None = None,
         vram_ceiling_gb: float = DEFAULT_VRAM_CEILING_GB,
     ) -> None:
         self.mode_controller = mode_controller or RuntimeModeController()
@@ -106,6 +108,7 @@ class LivingAvatarController:
         self.true_gaze = true_gaze or TrueGazeSolver()
         self.hcep = hcep_analyzer or HCEPAnalyzer()
         self.vram_ceiling_gb = max(0.5, float(vram_ceiling_gb))
+        self.video_worker = video_worker or PhotorealVideoWorker(vram_ceiling_gb=self.vram_ceiling_gb)
 
         self._mode_preference = "auto"
         self._avatar_mode = "3d_twin"
@@ -159,7 +162,14 @@ class LivingAvatarController:
         elif self._mode_preference == "photoreal":
             self._avatar_mode = "photoreal"
             if self._video_requested and vram_ok_for_video:
-                self._renderer_backend = "musetalk_video"
+                if self.video_worker.musetalk_weights_present:
+                    self._renderer_backend = "musetalk_video"
+                elif self.video_worker.has_reference:
+                    self._renderer_backend = "photoreal_portrait_cpu"
+                else:
+                    self._renderer_backend = "musetalk_video"
+            elif self.video_worker.has_reference:
+                self._renderer_backend = "photoreal_portrait_cpu"
             else:
                 # Strict VRAM guard falls back to zero-heavy-VRAM Kinect Fusion 3D textured head
                 self._renderer_backend = "kinect_fusion_mesh"
@@ -267,4 +277,5 @@ class LivingAvatarController:
             "vram_used_gb": self.latest_state.vram_used_gb,
             "fusion_mesh_url": self.fusion_adapter.state.last_mesh_url,
             "sensor_provider": self.sensor_manager.active_provider().name,
+            "photoreal_video": self.video_worker.get_status(vram_used_gb=self.latest_state.vram_used_gb),
         }

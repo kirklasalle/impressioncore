@@ -282,3 +282,22 @@ Provisioned gitignored local runtime binaries & weights on Kirk's workstation (`
 4. **Physical Xbox 360 Kinect v1 Live Capture (`bin/kinect_bridge_enhanced.dll` v2.0):**
    - `KinectConnector.open()`: `opened=True`, `last_hr=0x0`, Full `(C+D+S)` (`640x480` color + `320x240` depth), live room depth **`1,556–3,975 mm`**, native `Face Tracking v2.0` initialized, and `impressioncore.robotics.hcep.v1` emitted before clean `close()`.
    - *(Room-empty headless capture recorded `scale=0.0` / `0` tracked skeletons because no seated operator stood in FOV during automated verification; wiring `InitAudioCapture(pSensorPtr)` inside `KinectConnector.open()` remains a straightforward follow-up to populate live `INuiAudioBeam` DOA angles automatically on boot.)*
+
+---
+
+## 13. Phase 6 Production Polish (Kinect 4-Mic Auto-Init, Persistent Piper, SOTA Biometric ONNX, Mode B Photoreal Video & LoRA Studio)
+
+### 13.1 Upgrades Implemented Across All 5 Pillars
+1. **Kinect v1 4-Mic Auto-Init ([`kinect_connector.py`](../../src/orchestrator/kinect_connector.py)):** Added `NUI_INITIALIZE_FLAG_USES_AUDIO = 0x10000000` (`Full (C+D+S+A)` primary config with automatic fallbacks), bound `InitAudioCapture(c_void_p)` and `ShutdownAudioCapture()`, initialized `INuiAudioBeam + DMO AEC` automatically in `open()`, and ensured orderly audio teardown before `NuiShutdown()` in `release()`.
+2. **Persistent Warm Piper TTS Worker ([`tts_service.py`](../../src/intelligence/tts_service.py)):** Added persistent stdio JSON worker (`piper.exe --json-input --quiet`) with thread-safe lock, bounded reader queue (`15s` timeout), automatic one-shot fallback, and `atexit` cleanup via `close()` — cutting multi-chunk warm synthesis from `846.9 ms` cold down to **`151–323 ms`** (**~13.6x real-time** on CPU, **`0 MiB` VRAM**).
+3. **SOTA Biometric ONNX Encoders ([`biometric_encoders.py`](../../src/vision/biometric_encoders.py)):** Installed InsightFace **`w600k_mbf.onnx` (512-D)** and WeSpeaker **`voxceleb_resnet34_LM.onnx` (256-D, 80-mel)** inside gitignored `static/biometrics/`, auto-discovered with dynamic ONNX input mel-bin detection on `CPUExecutionProvider` (`243.8 ms` combined init+encode, **`0 MiB` VRAM**).
+4. **Mode B Photoreal Video & Lip-Sync Worker ([`photoreal_video_worker.py`](../../src/vision/photoreal_video_worker.py), [`living_avatar_controller.py`](../../src/orchestrator/living_avatar_controller.py), [`routes/avatar.py`](../../src/interfaces/routes/avatar.py), [`LivingAvatarCanvas.jsx`](../../src/interfaces/web_client/src/components/LivingAvatarCanvas.jsx)):** Added `PhotorealVideoWorker` supporting both optional `MuseTalk` weights under the strict `<3.0 GiB` GTX 1050 Ti ceiling and real-time zero-VRAM CPU portrait articulation (`photoreal_portrait_cpu`, **`7.65 ms/frame`** JPEG render) driven by visemes, blinks, and head pose; exposed `POST /v1/avatar/photoreal/reference`, `GET /v1/avatar/video/frame`, and 20 FPS MJPEG `GET /v1/avatar/video/stream`.
+5. **Turnkey GCP Spot Voice & LoRA Studio ([`routes/lora.py`](../../src/interfaces/routes/lora.py), [`triad_api.py`](../../src/interfaces/triad_api.py), [`VirtualIdVoiceModal.jsx`](../../src/interfaces/web_client/src/components/VirtualIdVoiceModal.jsx)):** Added `/v1/lora/status`, `/v1/lora/sample`, `/v1/lora/gcp/plan`, and `/v1/lora/register`; added a **20-prompt phonetically balanced calibration deck** to Sovereign Voice Studio and a full **Tab 3: Persona & LoRA Studio** inside `VirtualIdVoiceModal.jsx`.
+
+### 13.2 Complete Verification Snapshot (2026-12-10)
+- `ruff check` (Phase 6 modules, `scripts/verify_workstation_live.py`, & tests): **All checks passed!**
+- `npm --prefix src/interfaces/web_client run lint`: **0 errors / 0 warnings**; `npm run build`: **1417 modules (`vite v5.4.21`, 3.71s)**.
+- `node --test src/interfaces/web_client/runtime-proxy.test.mjs`: **1 pass, 0 fail**.
+- `pytest -v` (`test_phase0`..`test_phase6`, 7 suites): **37 passed** (0 failed, `26.98s`).
+- `pytest -q -m "not slow and not integration" src/tests/core/`: **634 passed** (0 failed, `71.50s`).
+- Live Hardware Verifier (`scripts/verify_workstation_live.py`): Kinect `Full (C+D+S+A)` + `Live 4-mic INuiAudioBeam + DMO AEC initialized`, warm Piper `322.8 ms` (`0 MiB` VRAM), `insightface_onnx_512d` + `wespeaker_onnx` 256-D (`243.8 ms`), Mode B `photoreal_portrait_cpu` (`7.65 ms/frame`), and `Qwen3-1.7B-Q4_K_M` CUDA (`1,743 MiB` VRAM).

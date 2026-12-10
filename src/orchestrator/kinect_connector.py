@@ -43,6 +43,7 @@ logger = logging.getLogger(__name__)
 NUI_INITIALIZE_FLAG_USES_COLOR = 0x02
 NUI_INITIALIZE_FLAG_USES_DEPTH = 0x20
 NUI_INITIALIZE_FLAG_USES_SKELETON = 0x08
+NUI_INITIALIZE_FLAG_USES_AUDIO = 0x10000000
 NUI_IMAGE_RESOLUTION_80x60 = 0
 NUI_IMAGE_RESOLUTION_320x240 = 1
 NUI_IMAGE_RESOLUTION_640x480 = 2
@@ -183,6 +184,7 @@ class KinectConnector:
         self.last_hr = 0
         self.color_mode = NUI_IMAGE_TYPE_COLOR
         self.skeleton_enabled = False
+        self.audio_beam_initialized = False
         self.sensor_count: int | None = None
         self.stream_states = {
             name: {
@@ -285,6 +287,14 @@ class KinectConnector:
             if hasattr(self.bridge, "SetBeamAngle"):
                 self.bridge.SetBeamAngle.argtypes = [ctypes.c_double]
                 self.bridge.SetBeamAngle.restype = ctypes.c_int
+
+            if hasattr(self.bridge, "InitAudioCapture"):
+                self.bridge.InitAudioCapture.argtypes = [ctypes.c_void_p]
+                self.bridge.InitAudioCapture.restype = ctypes.c_int
+
+            if hasattr(self.bridge, "ShutdownAudioCapture"):
+                self.bridge.ShutdownAudioCapture.argtypes = []
+                self.bridge.ShutdownAudioCapture.restype = None
 
             if hasattr(self.bridge, "GetFullSkeleton"):
                 self.bridge.GetFullSkeleton.argtypes = [
@@ -608,8 +618,15 @@ class KinectConnector:
 
                 self.sensor = sensor_ptr
 
-                # Try Multiple Initialization Flags (Depth is usually the most stable)
+                # Try Multiple Initialization Flags (C+D+S+A first, then fallback tiers)
                 configs = [
+                    (
+                        NUI_INITIALIZE_FLAG_USES_COLOR
+                        | NUI_INITIALIZE_FLAG_USES_DEPTH
+                        | NUI_INITIALIZE_FLAG_USES_SKELETON
+                        | NUI_INITIALIZE_FLAG_USES_AUDIO,
+                        "Full (C+D+S+A)",
+                    ),
                     (NUI_INITIALIZE_FLAG_USES_COLOR | NUI_INITIALIZE_FLAG_USES_DEPTH | NUI_INITIALIZE_FLAG_USES_SKELETON, "Full (C+D+S)"),
                     (NUI_INITIALIZE_FLAG_USES_COLOR | NUI_INITIALIZE_FLAG_USES_DEPTH, "Basic (C+D)"),
                     (NUI_INITIALIZE_FLAG_USES_DEPTH | NUI_INITIALIZE_FLAG_USES_SKELETON, "Depth+Skel (D+S)")
@@ -747,6 +764,23 @@ class KinectConnector:
                         "skeleton", False, getattr(e, "hresult", None), str(e)
                     )
                     logger.warning(f"Kinect Skeleton Tracking Enable exception: {e}")
+
+                if self.bridge and hasattr(self.bridge, "InitAudioCapture") and self.sensor:
+                    try:
+                        raw_ptr = (
+                            ctypes.cast(self.sensor, ctypes.c_void_p)
+                            if isinstance(self.sensor, ctypes._Pointer)
+                            else self.sensor
+                        )
+                        rc = int(self.bridge.InitAudioCapture(raw_ptr))
+                        self.audio_beam_initialized = rc >= 0
+                        if self.audio_beam_initialized:
+                            logger.info("Kinect 4-mic INuiAudioBeam + DMO AEC initialized")
+                        else:
+                            logger.warning(f"Kinect InitAudioCapture returned {rc}")
+                    except Exception as e:
+                        self.audio_beam_initialized = False
+                        logger.warning(f"Kinect InitAudioCapture exception: {e}")
 
                 self.is_open = True
                 return True
@@ -1080,6 +1114,10 @@ class KinectConnector:
 
     def release(self):
         with self.lock:
+            if self.bridge and self.audio_beam_initialized and hasattr(self.bridge, "ShutdownAudioCapture"):
+                with contextlib.suppress(Exception):
+                    self.bridge.ShutdownAudioCapture()
+            self.audio_beam_initialized = False
             if self.sensor:
                 with contextlib.suppress(Exception):
                     self.sensor.NuiShutdown()

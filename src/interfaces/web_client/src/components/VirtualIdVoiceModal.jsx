@@ -2,6 +2,29 @@ import React, { useEffect, useRef, useState } from 'react';
 import axios from 'axios';
 import { X, ShieldCheck, Mic, Square, Trash2, CheckCircle2, Cloud, Camera } from 'lucide-react';
 
+const VOICE_CALIBRATION_PROMPTS = [
+    'ImpressionCore sovereign virtual identity and acoustic calibration sample.',
+    'The quick onyx goblin jumps over the lazy dwarf before twilight.',
+    'Spatial microphone arrays isolate the primary speaker in noisy rooms.',
+    'Verify my official digital identity against encrypted depth measurements.',
+    'Five crisp blue jars hold fresh quartz, amber, and volcanic obsidian.',
+    'Full duplex speech synthesis enables immediate natural interruptions.',
+    'Check every sensor channel before activating the autonomous avatar.',
+    'Bright morning sunlight reflects off calm mountain harbor water.',
+    'Please schedule tomorrow morning engineering review for nine thirty.',
+    'Smooth vestibulo-ocular tracking preserves natural conversational eye contact.',
+    'All telemetry streams remain local, encrypted, and bounded by hardware policy.',
+    'Complex neural weights run quantized inside four gigabytes of memory.',
+    'Zero cloud transmission keeps personal voiceprints private on this machine.',
+    'Switch seamlessly between stylized geometry and photorealistic likeness.',
+    'Clear diction helps acoustic encoders measure pitch and formant structure.',
+    'Calibrate left and right channel alignment toward zero degrees azimuth.',
+    'Always honor explicit operator consent before enabling camera sensors.',
+    'Structured reasoning tools return deterministic results without side effects.',
+    'Every frame renders smoothly at sixty hertz with blink and gaze micro-motion.',
+    'Final calibration sample complete; ready for sovereign voice synthesis.',
+];
+
 function encodeInt16ToBase64(int16Array) {
     const bytes = new Uint8Array(int16Array.buffer, int16Array.byteOffset, int16Array.byteLength);
     let binary = '';
@@ -68,9 +91,8 @@ export default function VirtualIdVoiceModal({
 
     // Voice Studio state
     const [speakerName, setSpeakerName] = useState('sovereign_user');
-    const [clipTranscript, setClipTranscript] = useState(
-        'ImpressionCore sovereign virtual identity and acoustic calibration sample.',
-    );
+    const [promptIndex, setPromptIndex] = useState(0);
+    const [clipTranscript, setClipTranscript] = useState(VOICE_CALIBRATION_PROMPTS[0]);
     const [isRecordingClip, setIsRecordingClip] = useState(false);
     const [clipResult, setClipResult] = useState(null);
     const [gcpProjectId, setGcpProjectId] = useState('impressioncore-gcp');
@@ -78,18 +100,44 @@ export default function VirtualIdVoiceModal({
     const [gcpGpuType, setGcpGpuType] = useState('nvidia-l4');
     const [gcpPlan, setGcpPlan] = useState(null);
     const [voiceName, setVoiceName] = useState('kirk_piper_v1');
-    const [onnxPath, setOnnxPath] = useState('static/voices/kirk_piper_v1.onnx');
-    const [configJsonPath, setConfigJsonPath] = useState('static/voices/kirk_piper_v1.onnx.json');
+    const [onnxPath, setOnnxPath] = useState('static/voices/en_US-lessac-medium.onnx');
+    const [configJsonPath, setConfigJsonPath] = useState('static/voices/en_US-lessac-medium.onnx.json');
     const [voiceActivation, setVoiceActivation] = useState(null);
+
+    // LoRA Studio state
+    const [loraStatus, setLoraStatus] = useState(null);
+    const [loraCategory, setLoraCategory] = useState('persona');
+    const [loraUserPrompt, setLoraUserPrompt] = useState('Greet the user and report system status.');
+    const [loraAssistantResponse, setLoraAssistantResponse] = useState(
+        'ImpressionCore living avatar online. All local sensors and voice pipelines are ready.',
+    );
+    const [loraBaseModel, setLoraBaseModel] = useState('Qwen/Qwen3-1.7B');
+    const [loraPlan, setLoraPlan] = useState(null);
+    const [loraAdapterName, setLoraAdapterName] = useState('kirk_persona_v1');
+    const [loraAdapterPath, setLoraAdapterPath] = useState('models/adapters/kirk_persona_v1-q4_k_m.gguf');
 
     const recorderRef = useRef(null);
 
+    const selectPrompt = (nextIdx) => {
+        const clamped = (nextIdx + VOICE_CALIBRATION_PROMPTS.length) % VOICE_CALIBRATION_PROMPTS.length;
+        setPromptIndex(clamped);
+        setClipTranscript(VOICE_CALIBRATION_PROMPTS[clamped]);
+    };
+
     const refreshStatus = async () => {
         try {
-            const resp = await axios.get('/v1/identity/status');
-            setStatusData(resp.data);
-            if (!activeDid && Array.isArray(resp.data?.identities) && resp.data.identities.length > 0) {
-                setActiveDid(resp.data.identities[0].did);
+            const [idResp, loraResp] = await Promise.allSettled([
+                axios.get('/v1/identity/status'),
+                axios.get('/v1/lora/status'),
+            ]);
+            if (idResp.status === 'fulfilled') {
+                setStatusData(idResp.value.data);
+                if (!activeDid && Array.isArray(idResp.value.data?.identities) && idResp.value.data.identities.length > 0) {
+                    setActiveDid(idResp.value.data.identities[0].did);
+                }
+            }
+            if (loraResp.status === 'fulfilled') {
+                setLoraStatus(loraResp.value.data);
             }
         } catch (err) {
             setFeedback(err?.response?.data?.detail || err?.message || 'Failed to load identity status');
@@ -370,6 +418,65 @@ export default function VirtualIdVoiceModal({
         }
     };
 
+    const handleAddLoraSample = async () => {
+        setBusy(true);
+        setFeedback('');
+        try {
+            const resp = await axios.post('/v1/lora/sample', {
+                user_prompt: loraUserPrompt.trim(),
+                assistant_response: loraAssistantResponse.trim(),
+                category: loraCategory,
+            });
+            setFeedback(`LoRA sample added (${resp.data.sample_count || 0} total curated samples).`);
+            await refreshStatus();
+        } catch (err) {
+            setFeedback(err?.response?.data?.detail || err?.message || 'LoRA sample rejected');
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    const handleGenerateLoraPlan = async () => {
+        setBusy(true);
+        setFeedback('');
+        try {
+            const resp = await axios.post('/v1/lora/gcp/plan', {
+                project_id: gcpProjectId.trim(),
+                bucket_uri: gcpBucketUri.trim(),
+                adapter_name: loraAdapterName.trim() || 'avatar_persona_nexus',
+                base_model: loraBaseModel,
+                gpu_type: gcpGpuType,
+                zone: 'us-central1-a',
+                max_steps: 400,
+                max_run_hours: 3,
+            });
+            setLoraPlan(resp.data);
+            setFeedback('Generated GCP Spot QLoRA training workflow plan.');
+        } catch (err) {
+            setFeedback(err?.response?.data?.detail || err?.message || 'LoRA plan failed');
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    const handleRegisterLoraAdapter = async () => {
+        setBusy(true);
+        setFeedback('');
+        try {
+            const resp = await axios.post('/v1/lora/register', {
+                adapter_name: loraAdapterName.trim(),
+                gguf_path: loraAdapterPath.trim(),
+                vram_ceiling_gb: 3.0,
+            });
+            setFeedback(`Registered GGUF adapter "${resp.data?.adapter?.alias || loraAdapterName}".`);
+            await refreshStatus();
+        } catch (err) {
+            setFeedback(err?.response?.data?.detail || err?.message || 'Adapter registration failed');
+        } finally {
+            setBusy(false);
+        }
+    };
+
     const identities = statusData?.identities || [];
 
     return (
@@ -421,8 +528,19 @@ export default function VirtualIdVoiceModal({
                     >
                         Sovereign Voice Studio
                     </button>
+                    <button
+                        type="button"
+                        onClick={() => setActiveTab('lora')}
+                        className={`rounded px-3 py-1 font-semibold ${
+                            activeTab === 'lora'
+                                ? 'bg-amber-950 text-amber-300 border border-amber-500/50'
+                                : 'text-slate-400 hover:text-white'
+                        }`}
+                    >
+                        Persona &amp; LoRA Studio
+                    </button>
                     <div className="ml-auto font-mono text-[10px] text-slate-400">
-                        Sealing: {statusData?.key_protection || 'checking...'}
+                        Face: {statusData?.face_encoder || 'init'} · Voice: {statusData?.voice_encoder || 'init'}
                     </div>
                 </div>
 
@@ -606,7 +724,7 @@ export default function VirtualIdVoiceModal({
                                 )}
                             </div>
                         </div>
-                    ) : (
+                    ) : activeTab === 'voice' ? (
                         <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                             {/* Left: Clip Recorder */}
                             <div className="space-y-3 rounded-lg border border-slate-800 bg-slate-900/50 p-4">
@@ -621,7 +739,27 @@ export default function VirtualIdVoiceModal({
                                         onChange={(e) => setSpeakerName(e.target.value)}
                                         className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
                                     />
-                                    <label className="block text-[11px] text-slate-400">Calibration Transcript</label>
+                                    <div className="flex items-center justify-between pt-1">
+                                        <label className="text-[11px] text-slate-400">
+                                            Calibration Prompt ({promptIndex + 1}/{VOICE_CALIBRATION_PROMPTS.length})
+                                        </label>
+                                        <div className="flex gap-1">
+                                            <button
+                                                type="button"
+                                                onClick={() => selectPrompt(promptIndex - 1)}
+                                                className="rounded border border-slate-700 px-2 py-0.5 text-[10px] text-slate-300 hover:bg-slate-800"
+                                            >
+                                                Prev
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => selectPrompt(promptIndex + 1)}
+                                                className="rounded border border-slate-700 px-2 py-0.5 text-[10px] text-slate-300 hover:bg-slate-800"
+                                            >
+                                                Next
+                                            </button>
+                                        </div>
+                                    </div>
                                     <textarea
                                         rows={2}
                                         value={clipTranscript}
@@ -739,6 +877,129 @@ export default function VirtualIdVoiceModal({
                                             Active TTS Backend: {voiceActivation.tts?.backend || 'piper'}
                                         </div>
                                     )}
+                                </div>
+                            </div>
+                        </div>
+                    ) : (
+                        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                            {/* Left: Curate Persona / Nexus-L / MCP Training Pairs */}
+                            <div className="space-y-3 rounded-lg border border-slate-800 bg-slate-900/50 p-4">
+                                <div className="flex items-center justify-between">
+                                    <span className="font-bold uppercase tracking-wider text-amber-400">
+                                        1. Curate Persona &amp; Nexus-L Dataset
+                                    </span>
+                                    <span className="font-mono text-[10px] text-slate-400">
+                                        Samples: {loraStatus?.sample_count ?? 0}
+                                    </span>
+                                </div>
+                                <div className="grid grid-cols-2 gap-2">
+                                    <select
+                                        value={loraCategory}
+                                        onChange={(e) => setLoraCategory(e.target.value)}
+                                        className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-white"
+                                    >
+                                        <option value="persona">Avatar Persona</option>
+                                        <option value="nexus_l">Sandboxed Nexus-L</option>
+                                        <option value="mcp_tool">MCP 8-Server Tool</option>
+                                    </select>
+                                    <input
+                                        type="text"
+                                        value={loraBaseModel}
+                                        onChange={(e) => setLoraBaseModel(e.target.value)}
+                                        placeholder="Qwen/Qwen3-1.7B"
+                                        className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-white"
+                                    />
+                                </div>
+                                <textarea
+                                    rows={2}
+                                    value={loraUserPrompt}
+                                    onChange={(e) => setLoraUserPrompt(e.target.value)}
+                                    placeholder="User prompt..."
+                                    className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
+                                />
+                                <textarea
+                                    rows={3}
+                                    value={loraAssistantResponse}
+                                    onChange={(e) => setLoraAssistantResponse(e.target.value)}
+                                    placeholder="Assistant response (Law 8 & SAFE_LLM_NEXUS_COMMANDS enforced)..."
+                                    className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
+                                />
+                                <button
+                                    type="button"
+                                    onClick={handleAddLoraSample}
+                                    disabled={busy}
+                                    className="rounded border border-amber-500/60 bg-amber-950/50 px-3 py-1.5 font-semibold text-amber-200 hover:bg-amber-900/50"
+                                >
+                                    Validate &amp; Append Sample
+                                </button>
+                            </div>
+
+                            {/* Right: GCP Spot Plan & Local GGUF Registry */}
+                            <div className="space-y-3 rounded-lg border border-slate-800 bg-slate-900/50 p-4">
+                                <div className="flex items-center justify-between">
+                                    <span className="flex items-center gap-1.5 font-bold uppercase tracking-wider text-cyan-400">
+                                        <Cloud className="h-3.5 w-3.5" /> 2. GCP Spot QLoRA &amp; Adapter Registry
+                                    </span>
+                                    <span className="font-mono text-[10px] text-slate-400">
+                                        gcloud: {loraStatus?.gcloud_installed ? 'READY' : 'MISSING'}
+                                    </span>
+                                </div>
+                                <div className="grid grid-cols-2 gap-2">
+                                    <input
+                                        type="text"
+                                        value={gcpProjectId}
+                                        onChange={(e) => setGcpProjectId(e.target.value)}
+                                        placeholder="GCP Project ID"
+                                        className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-white"
+                                    />
+                                    <input
+                                        type="text"
+                                        value={gcpBucketUri}
+                                        onChange={(e) => setGcpBucketUri(e.target.value)}
+                                        placeholder="gs://bucket-uri"
+                                        className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-white"
+                                    />
+                                </div>
+                                <button
+                                    type="button"
+                                    onClick={handleGenerateLoraPlan}
+                                    disabled={busy}
+                                    className="rounded border border-cyan-500/60 bg-cyan-950/50 px-3 py-1.5 font-semibold text-cyan-300 hover:bg-cyan-900/50"
+                                >
+                                    Generate GCP Spot LoRA Plan
+                                </button>
+                                {Array.isArray(loraPlan?.steps) && (
+                                    <pre className="max-h-24 overflow-auto rounded border border-slate-800 bg-black/70 p-2 font-mono text-[10px] text-emerald-300">
+                                        {loraPlan.steps
+                                            .map((s) => `# ${s.name}\n${(s.command || []).join(' ')}`)
+                                            .join('\n\n')}
+                                    </pre>
+                                )}
+
+                                <div className="border-t border-slate-800 pt-2 space-y-1.5">
+                                    <div className="font-semibold text-emerald-300">Register Local GGUF LoRA Adapter</div>
+                                    <input
+                                        type="text"
+                                        value={loraAdapterName}
+                                        onChange={(e) => setLoraAdapterName(e.target.value)}
+                                        placeholder="Adapter name"
+                                        className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-white"
+                                    />
+                                    <input
+                                        type="text"
+                                        value={loraAdapterPath}
+                                        onChange={(e) => setLoraAdapterPath(e.target.value)}
+                                        placeholder="models/adapters/adapter.gguf"
+                                        className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-white"
+                                    />
+                                    <button
+                                        type="button"
+                                        onClick={handleRegisterLoraAdapter}
+                                        disabled={busy}
+                                        className="rounded border border-emerald-500/60 bg-emerald-950/40 px-3 py-1 font-semibold text-emerald-200 hover:bg-emerald-900/50"
+                                    >
+                                        Validate &amp; Register GGUF Adapter
+                                    </button>
                                 </div>
                             </div>
                         </div>

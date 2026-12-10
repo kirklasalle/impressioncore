@@ -6,6 +6,17 @@ This file is a mirror. Canonical changelog: docs/reference/CHANGELOG.md.
 Sync policy: docs/process/DOCUMENTATION_CANONICALIZATION_PLAN_20260718.md.
 
 
+## [1.0.7] - 2026-12-10
+
+See the [canonical changelog](reference/CHANGELOG.md#107---2026-12-10) and
+[Factored R&D Architecture](architecture/FULL_DUPLEX_LIVING_AVATAR_RD_2026.md#13-phase-6-production-polish-kinect-4-mic-auto-init-persistent-piper-sota-biometric-onnx-mode-b-photoreal-video--lora-studio)
+for Kinect 4-mic `INuiAudioBeam` auto-init, persistent warm Piper TTS worker (`151–323 ms`),
+InsightFace 512-D + WeSpeaker 256-D ONNX auto-discovery, Mode B `PhotorealVideoWorker` + MJPEG
+stream, turnkey `/v1/lora/*` Studio UI + 20-prompt Voice Calibration deck, and live workstation
+verification (**634 passed** in `src/tests/core/`, **37 passed** across Phase 0–6 suites,
+`vite v5.4.21` build **1417 modules**).
+
+
 ## [1.0.6] - 2026-12-09
 
 See the [canonical changelog](reference/CHANGELOG.md#106---2026-12-09) and

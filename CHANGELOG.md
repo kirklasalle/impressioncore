@@ -3,6 +3,15 @@
 All notable changes to the ImpressionCore project are documented in this file.
 
 
+## [1.0.7] - 2026-12-10
+
+### Phase 6 Production Polish & Workstation Runtime Provisioning
+
+- **Kinect 4-Mic Auto-Init & Mode B Photoreal Video Worker:** Added `NUI_INITIALIZE_FLAG_USES_AUDIO` + automatic `InitAudioCapture` / `ShutdownAudioCapture` lifecycle in `src/orchestrator/kinect_connector.py`; added `src/vision/photoreal_video_worker.py` (`photoreal_portrait_cpu` @ `7.65 ms`/frame + `MuseTalk` VRAM-guarded support), `/v1/avatar/photoreal/reference`, `/v1/avatar/video/frame`, `/v1/avatar/video/stream`, and live Mode B video view in `LivingAvatarCanvas.jsx`.
+- **Persistent Warm Piper TTS & SOTA Biometric ONNX:** Provisioned `bin/piper/`, `bin/llama/`, `models/Qwen3-1.7B-Q4_K_M.gguf`, and `static/biometrics/` (`w600k_mbf.onnx` + `voxceleb_resnet34_LM.onnx`); added persistent warm Piper stdio worker (`151–323 ms` warm synthesis, `0 MiB` VRAM), dynamic 80-mel WeSpeaker + InsightFace 512-D auto-discovery in `biometric_encoders.py`, `enable_thinking=False` + `listening on http` fixes in `llm_backend.py` / `llama_cpp_supervisor.py`, and `scripts/verify_workstation_live.py`.
+- **Turnkey GCP Voice & LoRA Studio + Verification:** Added `/v1/lora/*` REST routes (`src/interfaces/routes/lora.py`), 20-prompt calibration deck & Persona/LoRA Studio tab in `VirtualIdVoiceModal.jsx`, Section 13 in `FULL_DUPLEX_LIVING_AVATAR_RD_2026.md`, and `test_phase6_production_polish.py` (**37 passed** across Phase 0–6 suites, **634 passed** in `src/tests/core/`, clean ESLint & `vite v5.4.21` build).
+
+
 ## [1.0.6] - 2026-12-09
 
 ### End-to-End Frontend, Live Sensor/Viseme Bridge & Sovereign Virtual ID Studio (Phase 5)

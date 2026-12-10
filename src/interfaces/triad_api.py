@@ -278,7 +278,7 @@ async def system_monitor():
     return FileResponse(str(monitor_path), media_type="text/html")
 
 # --- Import and Include Domain Routers ---
-from src.interfaces.routes import system, agent0, vision, audio, rlm, chat, avatar, identity
+from src.interfaces.routes import system, agent0, vision, audio, rlm, chat, avatar, identity, lora
 
 app.include_router(system.router)
 app.include_router(agent0.router)
@@ -288,6 +288,7 @@ app.include_router(rlm.router)
 app.include_router(chat.router)
 app.include_router(avatar.router)
 app.include_router(identity.router)
+app.include_router(lora.router)
 
 if __name__ == "__main__":
     uvicorn.run(app, host="127.0.0.1", port=8000, log_config=None, access_log=False)

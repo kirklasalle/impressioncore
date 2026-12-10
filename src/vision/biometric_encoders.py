@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 import cv2
@@ -39,11 +40,19 @@ def cosine_similarity(vec_a: Sequence[float] | np.ndarray, vec_b: Sequence[float
     return float(max(-1.0, min(1.0, sim)))
 
 
+_BIOMETRICS_DIR = Path(__file__).resolve().parents[2] / "static" / "biometrics"
+
+
 class FaceBiometricEncoder:
     """Extracts 512-D L2-normalized face embeddings via InsightFace ONNX or local CPU fallback."""
 
     def __init__(self, onnx_model_path: str | None = None) -> None:
-        self.onnx_path = (onnx_model_path or os.environ.get("IMPRESSIONCORE_INSIGHTFACE_MODEL", "")).strip()
+        raw_path = (onnx_model_path or os.environ.get("IMPRESSIONCORE_INSIGHTFACE_MODEL", "")).strip()
+        if not raw_path:
+            default_onnx = _BIOMETRICS_DIR / "w600k_mbf.onnx"
+            if default_onnx.exists():
+                raw_path = str(default_onnx)
+        self.onnx_path = raw_path
         self.backend_name = "local_descriptor_512d"
         self._session = None
 
@@ -88,15 +97,24 @@ class VoiceprintEncoder:
     """Extracts L2-normalized speaker voiceprints via WeSpeaker ONNX or acoustic MFCC stats."""
 
     def __init__(self, onnx_model_path: str | None = None) -> None:
-        self.onnx_path = (onnx_model_path or os.environ.get("IMPRESSIONCORE_SPEAKER_ONNX_MODEL", "")).strip()
+        raw_path = (onnx_model_path or os.environ.get("IMPRESSIONCORE_SPEAKER_ONNX_MODEL", "")).strip()
+        if not raw_path:
+            default_onnx = _BIOMETRICS_DIR / "voxceleb_resnet34_LM.onnx"
+            if default_onnx.exists():
+                raw_path = str(default_onnx)
+        self.onnx_path = raw_path
         self.backend_name = "acoustic_mfcc_192d"
         self._session = None
+        self._onnx_n_mels = 80
 
         if self.onnx_path and os.path.exists(self.onnx_path):
             try:
                 import onnxruntime as ort
 
                 self._session = ort.InferenceSession(self.onnx_path, providers=["CPUExecutionProvider"])
+                in_shape = self._session.get_inputs()[0].shape
+                if in_shape and isinstance(in_shape[-1], int) and in_shape[-1] > 0:
+                    self._onnx_n_mels = int(in_shape[-1])
                 self.backend_name = "wespeaker_onnx"
             except Exception as exc:
                 logger.warning("WeSpeaker ONNX load failed, falling back to acoustic MFCC: %s", exc)
@@ -122,7 +140,9 @@ class VoiceprintEncoder:
                 fb[m - 1, f_center:f_right] = (f_right - np.arange(f_center, f_right)) / float(f_right - f_center)
         return fb
 
-    def _compute_fbank_and_mfcc(self, audio_f32: np.ndarray, sample_rate: int) -> tuple[np.ndarray, np.ndarray]:
+    def _compute_fbank_and_mfcc(
+        self, audio_f32: np.ndarray, sample_rate: int, *, n_mels: int = 40
+    ) -> tuple[np.ndarray, np.ndarray]:
         n_fft = 512
         hop = 160
         win = 400
@@ -133,7 +153,7 @@ class VoiceprintEncoder:
         idx = np.arange(win)[None, :] + hop * np.arange(num_frames)[:, None]
         frames = audio_f32[idx] * np.hanning(win)[None, :]
         power = (np.abs(np.fft.rfft(frames, n=n_fft, axis=1)) ** 2) / float(n_fft)
-        fb = self._mel_filterbank(n_fft, sample_rate, n_mels=40)
+        fb = self._mel_filterbank(n_fft, sample_rate, n_mels=n_mels)
         log_mel = np.log(np.maximum(power @ fb.T, 1e-8))
         # Omit C0 (overall log energy) so speaker spectral shape & formants (C1..C32) dominate
         mfcc = dct(log_mel, type=2, axis=1, norm="ortho")[:, 1:33]
@@ -146,14 +166,16 @@ class VoiceprintEncoder:
 
         audio = np.frombuffer(pcm16_bytes, dtype=np.int16).astype(np.float32) / 32768.0
         audio = audio - float(np.mean(audio))
-        log_mel, mfcc = self._compute_fbank_and_mfcc(audio, sample_rate)
 
         if self._session is not None:
+            log_mel, _ = self._compute_fbank_and_mfcc(audio, sample_rate, n_mels=self._onnx_n_mels)
             feats = (log_mel - np.mean(log_mel, axis=0, keepdims=True)).astype(np.float32)[None, ...]
             input_name = self._session.get_inputs()[0].name
             out = self._session.run(None, {input_name: feats})[0]
             emb = _l2_normalize(np.asarray(out, dtype=np.float32))
             return {"embedding": emb.tolist(), "dim": int(emb.size), "backend": self.backend_name}
+
+        _, mfcc = self._compute_fbank_and_mfcc(audio, sample_rate, n_mels=40)
 
         d1 = np.gradient(mfcc, axis=0)
         d2 = np.gradient(d1, axis=0)
