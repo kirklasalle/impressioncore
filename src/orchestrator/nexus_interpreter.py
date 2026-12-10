@@ -1,5 +1,6 @@
 import os
 import re
+from pathlib import Path
 from typing import Any
 
 from ..core.utils.hardware_detection import HardwareDetector
@@ -30,7 +31,8 @@ class NexusInterpreter:
     Supports basic function calls, nested expressions, and core Triad commands.
     """
 
-    def __init__(self):
+    def __init__(self, *, allow_file_ops: bool = False):
+        self.allow_file_ops = allow_file_ops
         self.functions = {
             "REQUEST-OUTPUT": self._handle_request,
             "RESPOND-TO": self._handle_respond,
@@ -124,11 +126,23 @@ class NexusInterpreter:
             except ValueError:
                 return token # Symbol
 
-    def execute(self, code: str, context: dict[str, Any] | None = None) -> Any:
+    def execute(
+        self,
+        code: str,
+        context: dict[str, Any] | None = None,
+        *,
+        allowed_functions: set[str] | frozenset[str] | None = None,
+        allow_file_ops: bool | None = None,
+    ) -> Any:
         """Parse and evaluate Nexus code."""
         try:
             ast = self.parse(code)
-            result = self.evaluate(ast, context or {})
+            exec_ctx = dict(context or {})
+            if allowed_functions is not None:
+                exec_ctx["__allowed_functions__"] = frozenset(str(f).upper() for f in allowed_functions)
+            if allow_file_ops is not None:
+                exec_ctx["__allow_file_ops__"] = allow_file_ops
+            result = self.evaluate(ast, exec_ctx)
             log_event("NEXUS", "Execution successful", payload={"code": code, "result": result})
             return result
         except Exception as e:
@@ -151,6 +165,11 @@ class NexusInterpreter:
 
         func_name = str(expr[0]).upper()
         args = expr[1:]
+
+        allowed_funcs = context.get("__allowed_functions__")
+        if allowed_funcs is not None and func_name not in allowed_funcs:
+            log_event("NEXUS-SECURITY", f"Blocked disallowed Nexus command: {func_name}", level="WARNING")
+            return f'(DENIED "{func_name}")'
 
         # Special forms that need lazy evaluation (don't pre-evaluate args)
         if func_name in ("IF", "COND", "LET", "PIPELINE", "ASYNC"):
@@ -253,15 +272,31 @@ class NexusInterpreter:
         return session_manager.get_global_context()
 
     def _get_safe_path(self, relative_path: str) -> str | None:
-        # Define project root (relative to this file)
-        base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-        target_path = os.path.abspath(os.path.join(base_dir, relative_path))
-        if target_path.startswith(base_dir):
-            return target_path
+        """Resolve a relative path strictly inside the project root, rejecting escapes and symlinks."""
+        if not isinstance(relative_path, str) or not relative_path or "\x00" in relative_path:
+            return None
+        base_dir = Path(__file__).resolve().parents[2]
+        candidate = Path(relative_path)
+        if candidate.is_absolute():
+            return None
+        try:
+            target_path = (base_dir / candidate).resolve(strict=False)
+        except OSError:
+            return None
+        if target_path.is_relative_to(base_dir):
+            return str(target_path)
         return None
+
+    def _file_ops_allowed(self, context: dict[str, Any]) -> bool:
+        return bool(context.get("__allow_file_ops__", self.allow_file_ops))
 
     def _handle_file_read(self, args, context):
         """(FILE-READ "path")"""
+        if not self._file_ops_allowed(context):
+            log_event("NEXUS-SECURITY", "Blocked FILE-READ in sandboxed Nexus-L execution", level="WARNING")
+            return "Error: File operations are disabled in sandboxed Nexus-L execution (use Guardian-approved MCP tools)"
+        if not args:
+            return "Error: Missing file path"
         path = self._get_safe_path(args[0])
         if not path or not os.path.exists(path):
             return f"Error: Access denied or file not found: {args[0]}"
@@ -275,14 +310,17 @@ class NexusInterpreter:
 
     def _handle_file_write(self, args, context):
         """(FILE-WRITE "path" "content")"""
+        if not self._file_ops_allowed(context):
+            log_event("NEXUS-SECURITY", "Blocked FILE-WRITE in sandboxed Nexus-L execution", level="WARNING")
+            return "Error: File operations are disabled in sandboxed Nexus-L execution (use Guardian-approved MCP tools)"
+        if len(args) < 2:
+            return "Error: Missing file path or content"
         path = self._get_safe_path(args[0])
         content = args[1]
 
         if not path:
             return f"Error: Access denied to path: {args[0]}"
 
-        # Security: Prevent writing to critical files like .py files for now?
-        # Let's allow it but log it heavily.
         if path.endswith((".py", ".json", ".md", ".jsx", ".css")):
             log_event("NEXUS-FILE", f"CRITICAL: Writing to code file: {path}", level="WARNING")
 

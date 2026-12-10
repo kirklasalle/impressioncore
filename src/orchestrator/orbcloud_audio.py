@@ -7,12 +7,25 @@ import wave
 
 import numpy as np
 import sounddevice as sd
-import speech_recognition as sr
+
+try:
+    import speech_recognition as sr
+except ImportError:
+    sr = None
 
 from src.orchestrator.sensory_hot_swap import hotswap_manager
 from src.orchestrator.system_logger import log_event
 
 logger = logging.getLogger(__name__)
+
+
+def compute_pcm16_rms(indata: np.ndarray) -> float:
+    """Compute RMS amplitude on the PCM16 scale in float32 without int16 squaring overflow."""
+    if indata is None or indata.size == 0:
+        return 0.0
+    audio_f32 = indata.astype(np.float32) * 32767.0
+    return float(np.sqrt(np.mean(audio_f32 * audio_f32)))
+
 
 class OrbCloudAudio:
     """
@@ -25,7 +38,7 @@ class OrbCloudAudio:
         self.audio_queue = queue.Queue()
         self.is_listening = False
         self.listen_thread = None
-        self.recognizer = sr.Recognizer()
+        self.recognizer = sr.Recognizer() if sr is not None else None
         self.microphone = None
         self.device_info = {}
 
@@ -92,6 +105,7 @@ class OrbCloudAudio:
             MIN_SPEECH_DURATION = 0.5 # Minimum speech to trigger
 
             buffer = []
+            buffer_lock = threading.Lock()
             is_speaking = False
             last_speech_time = time.time()
             speech_start_time = 0
@@ -101,52 +115,38 @@ class OrbCloudAudio:
                     if status:
                         log_event("AUDIO", f"Stream status: {status}", level="DEBUG")
 
-                    # Calculate RMS amplitude
-                    audio_data = (indata * 32767).astype(np.int16)
-                    # Simple RMS calculation
-                    rms = np.sqrt(np.mean(audio_data**2))
+                    rms = compute_pcm16_rms(indata)
+                    audio_data = np.clip(indata.astype(np.float32) * 32767.0, -32768, 32767).astype(np.int16)
 
-                    nonlocal is_speaking, last_speech_time, speech_start_time, buffer
+                    nonlocal is_speaking, last_speech_time, speech_start_time
 
-                    if rms > SILENCE_THRESHOLD:
-                        if not is_speaking:
-                            is_speaking = True
-                            speech_start_time = time.time()
-                            log_event("AUDIO", "Speech Detected...", level="DEBUG")
-                        last_speech_time = time.time()
-                        buffer.append(audio_data.copy())
-                    else:
-                        if is_speaking:
+                    with buffer_lock:
+                        if rms > SILENCE_THRESHOLD:
+                            if not is_speaking:
+                                is_speaking = True
+                                speech_start_time = time.time()
+                                log_event("AUDIO", "Speech Detected...", level="DEBUG")
+                            last_speech_time = time.time()
+                            buffer.append(audio_data.copy())
+                        elif is_speaking:
                             # We are in the silence after speech, keep recording for context
                             buffer.append(audio_data.copy())
-
-                            # Check for silence timeout INSIDE the callback (or use a flag)
-                            # Ideally we handle timeout in the main loop, but we need to know the time.
-                            # We update last_speech_time only when speaking.
-                            pass
 
                 # Start stream
                 with sd.InputStream(device=self.device_index, channels=1, samplerate=self.sample_rate, callback=audio_callback):
                     while self.is_listening:
                         time.sleep(0.1)
-                        if is_speaking and (time.time() - last_speech_time > SILENCE_DURATION):
-                            # End of speech detected
-                            duration = time.time() - speech_start_time
-                            if duration >= MIN_SPEECH_DURATION:
-                                log_event("AUDIO", "Silence detected. Processing speech chunk...")
-                                # Concatenate buffer safely
-                                if buffer:
+                        full_audio = None
+                        with buffer_lock:
+                            if is_speaking and (time.time() - last_speech_time > SILENCE_DURATION):
+                                duration = time.time() - speech_start_time
+                                if duration >= MIN_SPEECH_DURATION and buffer:
+                                    log_event("AUDIO", "Silence detected. Processing speech chunk...")
                                     full_audio = np.concatenate(buffer)
-                                    buffer = [] # Clear buffer
-                                    is_speaking = False
-
-                                    # Process in a separate thread to not block the VAD?
-                                    # For CLI, blocking is fine for now, or use the callback directly.
-                                    self._process_audio_data(full_audio, callback)
-                            else:
-                                # Too short, discard
                                 buffer = []
                                 is_speaking = False
+                        if full_audio is not None:
+                            self._process_audio_data(full_audio, callback)
 
             except Exception as e:
                 log_event("AUDIO", f"Stream Error: {e}", level="ERROR")
@@ -157,6 +157,9 @@ class OrbCloudAudio:
 
     def _process_audio_data(self, audio_data, callback):
         """Helper to process raw numpy audio data with Whisper."""
+        if sr is None or self.recognizer is None:
+            log_event("AUDIO", "speech_recognition unavailable; local STT skipped.", level="WARNING")
+            return
         try:
              # creating wav in memory
             byte_io = io.BytesIO()
@@ -171,23 +174,14 @@ class OrbCloudAudio:
             with sr.AudioFile(byte_io) as source:
                 recorded_audio = self.recognizer.record(source)
 
-            # Recognize
+            # Recognize locally only (sovereign privacy: never transmit raw user audio off-device)
             try:
-                # Prioritize Whisper if available, else Google
-                # Note: recognize_whisper might download the model on first run.
                 text = self.recognizer.recognize_whisper(recorded_audio)
                 log_event("AUDIO", f"Whisper Symbol: {text}", modality="audio")
                 if text.strip() and callback:
                     callback(text)
             except Exception as e:
-                log_event("AUDIO", f"Whisper Failed ({e}), trying Fallback...", level="WARNING")
-                try:
-                    text = self.recognizer.recognize_google(recorded_audio)
-                    log_event("AUDIO", f"Google Symbol: {text}", modality="audio")
-                    if text.strip() and callback:
-                        callback(text)
-                except Exception:
-                    log_event("AUDIO", "Speech could not be understood.", level="DEBUG")
+                log_event("AUDIO", f"Local Whisper STT failed ({e}); failing closed locally.", level="WARNING")
 
         except Exception as e:
             log_event("AUDIO", f"Processing Error: {e}", level="ERROR")

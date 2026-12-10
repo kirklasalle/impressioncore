@@ -26,31 +26,87 @@ from src.core.quantization.turboquant_config import TurboQuantConfig
 logger = logging.getLogger(__name__)
 
 
+def pack_bits(values: torch.Tensor, bits: int) -> torch.Tensor:
+    """Physically bit-pack unsigned integer values (`1..8` bits per item) into `uint8`."""
+    if bits < 1 or bits > 8:
+        raise ValueError(f"bits must be in [1, 8], got {bits}")
+    if bits == 8:
+        return (values.to(torch.int64) & 0xFF).to(torch.uint8).reshape(-1).contiguous()
+
+    flat = (values.reshape(-1).to(torch.int64)) & ((1 << bits) - 1)
+    numel = flat.numel()
+    if numel == 0:
+        return torch.empty((0,), dtype=torch.uint8, device=values.device)
+
+    pad = (-numel) % 8
+    if pad:
+        flat = torch.nn.functional.pad(flat, (0, pad))
+    groups = flat.view(-1, 8)
+    bit_shifts = (torch.arange(8, device=values.device, dtype=torch.int64) * bits).unsqueeze(0)
+    packed_i64 = torch.sum(groups << bit_shifts, dim=-1)  # max 7*8 = 56 bits -> fits signed int64
+    byte_shifts = (torch.arange(bits, device=values.device, dtype=torch.int64) * 8).unsqueeze(0)
+    packed_bytes = ((packed_i64.unsqueeze(-1) >> byte_shifts) & 0xFF).to(torch.uint8)
+    return packed_bytes.reshape(-1).contiguous()
+
+
+def unpack_bits(
+    packed: torch.Tensor,
+    bits: int,
+    original_shape: tuple[int, ...],
+    *,
+    dtype: torch.dtype = torch.int8,
+) -> torch.Tensor:
+    """Unpack bit-packed `uint8` tensor back to exact `original_shape` integer values."""
+    if bits < 1 or bits > 8:
+        raise ValueError(f"bits must be in [1, 8], got {bits}")
+    numel = 1
+    for dim_sz in original_shape:
+        numel *= dim_sz
+    if bits == 8:
+        return packed[:numel].to(dtype).view(original_shape)
+    if numel == 0:
+        return torch.empty(original_shape, dtype=dtype, device=packed.device)
+
+    groups_bytes = packed.reshape(-1, bits).to(torch.int64)
+    byte_shifts = (torch.arange(bits, device=packed.device, dtype=torch.int64) * 8).unsqueeze(0)
+    packed_i64 = torch.sum(groups_bytes << byte_shifts, dim=-1)
+    bit_shifts = (torch.arange(8, device=packed.device, dtype=torch.int64) * bits).unsqueeze(0)
+    unpacked = (packed_i64.unsqueeze(-1) >> bit_shifts) & ((1 << bits) - 1)
+    return unpacked.reshape(-1)[:numel].to(dtype).view(original_shape)
+
+
 @dataclass
 class CompressedTensor:
     """Container for a TurboQuant-compressed tensor.
 
-    Stores the quantized codes, scale/offset parameters, rotation seed,
-    and optional QJL sign bits — everything needed to decompress.
+    Supports both true sub-byte physical bit-packing (`bit_packed=True`)
+    for real RAM/VRAM footprint reduction and unpacked legacy inputs.
     """
 
-    codes: torch.Tensor  # int8 quantized codes: same shape as original
+    codes: torch.Tensor  # uint8 bit-packed bytes (when bit_packed=True) or int8 codes
     scales: torch.Tensor  # per-block scale factors
     offsets: torch.Tensor  # per-block offset (zero-point)
     rotation_seed: int  # seed used to generate the rotation matrix
-    qjl_signs: torch.Tensor | None  # 1-bit QJL sign tensor (packed uint8), or None
+    qjl_signs: torch.Tensor | None  # 1-bit QJL sign tensor (bit-packed uint8 if bit_packed), or None
     original_shape: tuple[int, ...]
     original_dtype: torch.dtype
     bits: int
+    bit_packed: bool = False
+
+    def actual_bytes(self) -> int:
+        """Actual allocated tensor storage in bytes across codes, scales, offsets, and QJL."""
+        code_bytes = self.codes.numel() * self.codes.element_size()
+        param_bytes = (
+            self.scales.numel() * self.scales.element_size()
+            + self.offsets.numel() * self.offsets.element_size()
+        )
+        qjl_bytes = self.qjl_signs.numel() * self.qjl_signs.element_size() if self.qjl_signs is not None else 0
+        return code_bytes + param_bytes + qjl_bytes
 
     def numel_compressed(self) -> int:
-        """Theoretical compressed storage in bytes with proper bit-packing.
-
-        Codes are stored as int8 for PyTorch compatibility but only use
-        `self.bits` bits of information per element. QJL signs are 1-bit.
-        A production implementation would bit-pack these for the sizes
-        computed here.
-        """
+        """Compressed storage in bytes (exact allocated bytes when `bit_packed=True`)."""
+        if self.bit_packed:
+            return self.actual_bytes()
         code_bytes = math.ceil(self.codes.numel() * self.bits / 8)
         param_bytes = (self.scales.numel() + self.offsets.numel()) * self.scales.element_size()
         qjl_bytes = math.ceil(self.qjl_signs.numel() / 8) if self.qjl_signs is not None else 0
@@ -414,19 +470,23 @@ class TurboQuantCompressor(nn.Module):
             x_reconstructed = self.quantizer.dequantize(codes, scales, offsets, x_rotated.shape[-1])
             residual = x_rotated - x_reconstructed
 
-            # Encode residual sign bits
+            # Encode residual sign bits (1-bit packed below)
             self.qjl.dim = x.shape[-1]
             qjl_signs = self.qjl.encode(residual, seed)
 
+        packed_codes = pack_bits(codes, self.config.integer_bits)
+        packed_qjl = pack_bits(qjl_signs, 1) if qjl_signs is not None else None
+
         return CompressedTensor(
-            codes=codes,
-            scales=scales,
-            offsets=offsets,
+            codes=packed_codes,
+            scales=scales.to(torch.float16),
+            offsets=offsets.to(torch.float16),
             rotation_seed=seed,
-            qjl_signs=qjl_signs,
+            qjl_signs=packed_qjl,
             original_shape=original_shape,
             original_dtype=original_dtype,
             bits=self.config.integer_bits,
+            bit_packed=True,
         )
 
     def decompress(self, compressed: CompressedTensor) -> torch.Tensor:
@@ -443,18 +503,27 @@ class TurboQuantCompressor(nn.Module):
             return compressed.codes.to(compressed.original_dtype)
 
         original_last_dim = compressed.original_shape[-1]
+        codes = compressed.codes
+        qjl_signs = compressed.qjl_signs
+        if compressed.bit_packed:
+            codes = unpack_bits(codes, compressed.bits, compressed.original_shape, dtype=torch.int8)
+            if qjl_signs is not None:
+                qjl_signs = unpack_bits(qjl_signs, 1, compressed.original_shape, dtype=torch.uint8)
+
+        scales = compressed.scales.float()
+        offsets = compressed.offsets.float()
 
         # Stage 1: Dequantize from scalar codes
         x_rotated = self.quantizer.dequantize(
-            compressed.codes, compressed.scales, compressed.offsets, original_last_dim
+            codes, scales, offsets, original_last_dim
         )
 
         # Stage 2: Add QJL residual correction if available
-        if compressed.qjl_signs is not None:
+        if qjl_signs is not None:
             self.qjl.dim = original_last_dim
             # Estimate residual magnitude from quantization step size
-            avg_scale = compressed.scales.float().mean().item()
-            residual_approx = self.qjl.decode(compressed.qjl_signs, compressed.rotation_seed, scale=avg_scale * 0.5)
+            avg_scale = scales.mean().item()
+            residual_approx = self.qjl.decode(qjl_signs, compressed.rotation_seed, scale=avg_scale * 0.5)
             x_rotated = x_rotated + residual_approx
 
         # Stage 3: Inverse rotation to recover original coordinate space
@@ -478,6 +547,8 @@ class TurboQuantCompressor(nn.Module):
             "compression_ratio": compressed.compression_ratio,
             "original_bytes": compressed.numel_original(),
             "compressed_bytes": compressed.numel_compressed(),
+            "actual_bytes": compressed.actual_bytes(),
+            "bit_packed": compressed.bit_packed,
             "bits_per_channel": self.config.bits_per_channel,
             "qjl_enabled": compressed.qjl_signs is not None,
             "rotation_type": self.config.rotation_type,

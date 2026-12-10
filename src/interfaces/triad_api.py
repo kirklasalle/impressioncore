@@ -81,9 +81,11 @@ from src.intelligence.tts_service import TTSService
 from src.core.config.runtime_mode_config import load_runtime_mode_config
 from src.interfaces.telemetry_manager import get_telemetry_manager
 from src.orchestrator.kinect_fusion_adapter import KinectFusionAdapter
+from src.orchestrator.living_avatar_controller import LivingAvatarController
 from src.orchestrator.session_manager import session_manager
 from src.orchestrator.runtime_mode_controller import RuntimeModeController
 from src.orchestrator.unified_triad import UnifiedBrainTriad
+from src.vision.sensor_provider import SensorProviderManager, VisionLayerSensorProvider
 
 def initialize_runtime() -> None:
     """Initialize heavyweight resources off the HTTP event loop."""
@@ -128,9 +130,18 @@ def initialize_runtime() -> None:
         )
         api_state.triad_instance.runtime_mode_controller = api_state.runtime_mode_controller
 
-        # Kinect fusion adapter
+        # Kinect fusion adapter & non-contending Living Avatar sensor bridge
         api_state.kinect_fusion_adapter = KinectFusionAdapter()
         api_state.kinect_fusion_adapter.refresh(getattr(api_state.triad_instance, "vision", None))
+        api_state.living_avatar_controller = LivingAvatarController(
+            mode_controller=api_state.runtime_mode_controller,
+            sensor_manager=SensorProviderManager(
+                vision_provider=VisionLayerSensorProvider(
+                    lambda: getattr(api_state.triad_instance, "vision", None)
+                )
+            ),
+            fusion_adapter=api_state.kinect_fusion_adapter,
+        )
 
         # Init Audio Intelligence
         try:
@@ -240,8 +251,10 @@ async def readiness():
         status_code=200 if ready else 503,
     )
 
-# Serve static mounts
-app.mount("/audio", StaticFiles(directory="logs"), name="audio")
+# Serve static mounts (never expose logs/ directly over HTTP)
+audio_cache_dir = str(_PROJECT_ROOT / "static" / "audio_cache")
+os.makedirs(audio_cache_dir, exist_ok=True)
+app.mount("/audio", StaticFiles(directory=audio_cache_dir), name="audio")
 
 capture_dir = str(_WEB_CLIENT_PUBLIC / "captures")
 os.makedirs(capture_dir, exist_ok=True)
@@ -254,6 +267,10 @@ app.mount("/voice_recordings", StaticFiles(directory=voice_rec_dir), name="voice
 public_dir = str(_WEB_CLIENT_PUBLIC)
 app.mount("/static", StaticFiles(directory=public_dir), name="static")
 
+avatar_meshes_dir = str(_PROJECT_ROOT / "static" / "avatar_meshes")
+os.makedirs(avatar_meshes_dir, exist_ok=True)
+app.mount("/avatar_meshes", StaticFiles(directory=avatar_meshes_dir), name="avatar_meshes")
+
 @app.get("/system_monitor.html")
 async def system_monitor():
     """Serve the System Monitor HTML page."""
@@ -261,7 +278,7 @@ async def system_monitor():
     return FileResponse(str(monitor_path), media_type="text/html")
 
 # --- Import and Include Domain Routers ---
-from src.interfaces.routes import system, agent0, vision, audio, rlm, chat
+from src.interfaces.routes import system, agent0, vision, audio, rlm, chat, avatar, identity
 
 app.include_router(system.router)
 app.include_router(agent0.router)
@@ -269,6 +286,8 @@ app.include_router(vision.router)
 app.include_router(audio.router)
 app.include_router(rlm.router)
 app.include_router(chat.router)
+app.include_router(avatar.router)
+app.include_router(identity.router)
 
 if __name__ == "__main__":
     uvicorn.run(app, host="127.0.0.1", port=8000, log_config=None, access_log=False)

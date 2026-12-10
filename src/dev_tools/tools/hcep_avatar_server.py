@@ -36,11 +36,13 @@ Created: January 2026
 """
 
 import asyncio
+import hmac
 import json
 import logging
 import os
 import sys
 import time
+import urllib.parse
 
 # Add project root to path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -158,8 +160,34 @@ class HCEPAvatarServer:
         )
         self.messages_sent += 1
 
-    async def handle_client(self, websocket, path):
+    def _is_authorized(self, websocket) -> bool:
+        """Verify X-API-Key (or explicit local-dev loopback opt-in) on WebSocket handshake."""
+        headers = None
+        req = getattr(websocket, "request", None)
+        if req is not None:
+            headers = getattr(req, "headers", None)
+        if headers is None:
+            headers = getattr(websocket, "request_headers", {}) or {}
+
+        origin = headers.get("origin") or headers.get("Origin") or ""
+        if origin:
+            parsed = urllib.parse.urlparse(origin)
+            if parsed.hostname not in {"localhost", "127.0.0.1", "::1"}:
+                return False
+
+        expected = os.environ.get("IMPRESSIONCORE_API_KEY", "").strip()
+        supplied = headers.get("x-api-key") or headers.get("X-API-Key") or ""
+        if expected:
+            return bool(supplied) and hmac.compare_digest(supplied.encode(), expected.encode())
+
+        # Fail closed when unconfigured unless explicit local-dev opt-in is enabled
+        return os.environ.get("HCEP_ALLOW_LOCAL_DEV", "0") == "1"
+
+    async def handle_client(self, websocket, path=None):
         """Handle individual client connection"""
+        if not self._is_authorized(websocket):
+            await websocket.close(code=4401, reason="Unauthorized")
+            return
         await self.register(websocket)
         try:
             async for message in websocket:
@@ -214,7 +242,7 @@ class HCEPAvatarServer:
             logger.info("Kinect opened successfully!")
 
             # Initialize components
-            face_manager = FaceIdentityManager("avatar_faces.pkl")
+            face_manager = FaceIdentityManager("avatar_faces.json")
             hcep_analyzer = HCEPAnalyzer()
 
             # Broadcast device info

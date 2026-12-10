@@ -261,13 +261,40 @@ class KinectConnector:
             self.bridge.GetSoundSourceAngle.argtypes = [ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double)]
             self.bridge.GetSoundSourceAngle.restype = ctypes.c_int
 
-            # GetFaceMesh(float* points, int maxPoints) -> int
+            # GetFaceMesh(float* points, int maxPoints) -> int (supports full 121 Candide-3 or legacy 87)
             self.bridge.GetFaceMesh.argtypes = [ctypes.POINTER(ctypes.c_float), ctypes.c_int]
             self.bridge.GetFaceMesh.restype = ctypes.c_int
 
             # LinkFaceToSkeleton(int skeletonIndex) -> int
             self.bridge.LinkFaceToSkeleton.argtypes = [ctypes.c_int]
             self.bridge.LinkFaceToSkeleton.restype = ctypes.c_int
+
+            # Optional v2.0 exports (Candide-3 AUs, SUs, beam steering, 20-joint skeleton)
+            if hasattr(self.bridge, "GetFaceAnimationUnits"):
+                self.bridge.GetFaceAnimationUnits.argtypes = [ctypes.POINTER(ctypes.c_float), ctypes.c_int]
+                self.bridge.GetFaceAnimationUnits.restype = ctypes.c_int
+
+            if hasattr(self.bridge, "GetFaceShapeUnits"):
+                self.bridge.GetFaceShapeUnits.argtypes = [
+                    ctypes.POINTER(ctypes.c_float),
+                    ctypes.c_int,
+                    ctypes.POINTER(ctypes.c_int),
+                ]
+                self.bridge.GetFaceShapeUnits.restype = ctypes.c_int
+
+            if hasattr(self.bridge, "SetBeamAngle"):
+                self.bridge.SetBeamAngle.argtypes = [ctypes.c_double]
+                self.bridge.SetBeamAngle.restype = ctypes.c_int
+
+            if hasattr(self.bridge, "GetFullSkeleton"):
+                self.bridge.GetFullSkeleton.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.POINTER(ctypes.c_float),
+                    ctypes.POINTER(ctypes.c_int),
+                    ctypes.POINTER(ctypes.c_int),
+                    ctypes.c_int,
+                ]
+                self.bridge.GetFullSkeleton.restype = ctypes.c_int
 
             self.face_tracking_enabled = True
             logger.info("Native Face Tracking, Mesh & Audio bindings configured (K2VR-style)")
@@ -381,9 +408,9 @@ class KinectConnector:
             logger.debug(f"ProcessFace exception: {e}")
             return {'success': False, 'exception': str(e)}
 
-    def get_face_mesh(self) -> list:
+    def get_face_mesh(self, max_points: int = 121) -> list:
         """
-        Retrieve 87-point 3D face mesh from native tracker.
+        Retrieve 3D Candide-3 face mesh (up to 121 vertices; 87-pt compatible).
 
         Returns:
             List of [x, y, z] points or empty list on failure.
@@ -392,9 +419,9 @@ class KinectConnector:
             return []
 
         try:
-            # 87 points * 3 floats (x, y, z)
-            mesh_buffer = (ctypes.c_float * (87 * 3))()
-            count = self.bridge.GetFaceMesh(mesh_buffer, 87)
+            count_cap = max(1, int(max_points))
+            mesh_buffer = (ctypes.c_float * (count_cap * 3))()
+            count = self.bridge.GetFaceMesh(mesh_buffer, count_cap)
 
             if count > 0:
                 points = []
@@ -409,6 +436,33 @@ class KinectConnector:
         except Exception as e:
             logger.debug(f"GetFaceMesh failed: {e}")
             return []
+
+    def get_face_animation_units(self) -> list[float]:
+        """Retrieve 6 Candide-3 Animation Units (AUs) in [-1.0, +1.0] from native FaceTrackLib."""
+        if not self.bridge or not self.face_tracking_initialized or not hasattr(self.bridge, "GetFaceAnimationUnits"):
+            return []
+        try:
+            buf = (ctypes.c_float * 6)()
+            count = self.bridge.GetFaceAnimationUnits(buf, 6)
+            return [float(buf[i]) for i in range(count)] if count > 0 else []
+        except Exception as e:
+            logger.debug(f"GetFaceAnimationUnits failed: {e}")
+            return []
+
+    def get_face_shape_units(self) -> tuple[list[float], bool]:
+        """Retrieve 11 Candide-3 Shape Units (SUs) and convergence flag."""
+        if not self.bridge or not self.face_tracking_initialized or not hasattr(self.bridge, "GetFaceShapeUnits"):
+            return [], False
+        try:
+            buf = (ctypes.c_float * 11)()
+            converged = ctypes.c_int(0)
+            count = self.bridge.GetFaceShapeUnits(buf, 11, ctypes.byref(converged))
+            if count > 0:
+                return [float(buf[i]) for i in range(count)], bool(converged.value)
+            return [], False
+        except Exception as e:
+            logger.debug(f"GetFaceShapeUnits failed: {e}")
+            return [], False
 
     def shutdown_face_tracking(self):
         """Shutdown native face tracking."""
@@ -914,6 +968,16 @@ class KinectConnector:
                 'confidence': conf.value
             }
         return {}
+
+    def set_beam_angle(self, angle_deg: float) -> bool:
+        """Steer the Kinect 4-mic hardware audio beam toward target azimuth in [-50, +50] deg."""
+        if not self.bridge or not hasattr(self.bridge, "SetBeamAngle"):
+            return False
+        try:
+            return self.bridge.SetBeamAngle(float(angle_deg)) == 0
+        except Exception as e:
+            logger.debug(f"SetBeamAngle failed: {e}")
+            return False
 
     def read(self):
         """Returns a dict of available frames using Direct Polling (Fastest)."""

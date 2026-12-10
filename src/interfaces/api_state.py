@@ -18,8 +18,13 @@ tts_service = None
 telemetry_manager = None
 runtime_mode_controller = None
 kinect_fusion_adapter = None
+living_avatar_controller = None
+virtual_id_vault = None
+active_challenge_manager = None
+voice_registry = None
 vector_memory = None
 msg_queue = []
+duplex_active_sessions = 0
 
 # Path references
 _THIS_DIR = Path(__file__).resolve().parent

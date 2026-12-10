@@ -9,6 +9,8 @@ Created: January 14, 2026
 Author: ImpressionCore Team
 """
 
+import secrets
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
@@ -42,6 +44,11 @@ class LivenessResult:
     # Challenge-response (if used)
     challenge_passed: bool = False
 
+    # Hard 3D depth anti-spoofing veto (Phase 3)
+    depth_veto: bool = False
+    veto_reason: str | None = None
+    depth_residual_mm: float | None = None
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "is_live": self.is_live,
@@ -49,7 +56,10 @@ class LivenessResult:
             "checks": {k: round(v, 3) for k, v in self.checks.items()},
             "track_id": self.track_id,
             "bbox": list(self.bbox),
-            "challenge_passed": self.challenge_passed
+            "challenge_passed": self.challenge_passed,
+            "depth_veto": self.depth_veto,
+            "veto_reason": self.veto_reason,
+            "depth_residual_mm": round(self.depth_residual_mm, 3) if self.depth_residual_mm is not None else None,
         }
 
 
@@ -153,14 +163,23 @@ class LivenessDetector:
             if blink_score is not None:
                 checks["blink"] = blink_score
 
-        # 6. Depth Verification (requires Kinect depth frame)
+        # 6. Depth Verification & Hard Anti-Spoofing Veto (Kinect depth frame)
+        depth_veto = False
+        veto_reason = None
+        depth_residual_mm = None
         if depth_frame is not None and self.enable_depth:
-            checks["depth"] = self._check_depth(depth_frame, bbox)
+            depth_score, depth_residual_mm, depth_veto, veto_reason = self.analyze_depth_surface(
+                depth_frame, bbox, frame_shape=(h_frame, w_frame)
+            )
+            checks["depth"] = depth_score
 
         # Calculate overall score
-        confidence = np.mean(list(checks.values())) if checks else 0.5
-
+        confidence = float(np.mean(list(checks.values()))) if checks else 0.5
         is_live = confidence >= self.LIVENESS_THRESHOLD
+
+        if depth_veto:
+            is_live = False
+            confidence = min(confidence, 0.15)
 
         if is_live:
             self.stats["live_detected"] += 1
@@ -172,7 +191,10 @@ class LivenessDetector:
             confidence=confidence,
             checks=checks,
             track_id=track_id,
-            bbox=bbox
+            bbox=bbox,
+            depth_veto=depth_veto,
+            veto_reason=veto_reason,
+            depth_residual_mm=depth_residual_mm,
         )
 
     def _check_texture(self, face_img: np.ndarray) -> float:
@@ -341,44 +363,67 @@ class LivenessDetector:
         ear = (A + B) / (2.0 * C) if C > 0 else 0
         return ear
 
-    def _check_depth(self, depth_frame: np.ndarray,
-                    bbox: tuple) -> float:
-        """
-        Verify 3D depth using Kinect depth camera.
+    def analyze_depth_surface(
+        self,
+        depth_frame: np.ndarray,
+        bbox: tuple[int, int, int, int],
+        frame_shape: tuple[int, int] | None = None,
+    ) -> tuple[float, float | None, bool, str | None]:
+        """Fit a 3D plane across face ROI depth samples and enforce a hard flatness veto."""
+        if depth_frame is None or depth_frame.size == 0:
+            return 0.5, None, False, None
 
-        Real faces have 3D depth variation, photos are flat.
-        """
         x, y, w, h = bbox
-
-        # Validate bounds
         h_d, w_d = depth_frame.shape[:2]
-        x = max(0, min(x, w_d - 1))
-        y = max(0, min(y, h_d - 1))
-        w = min(w, w_d - x)
-        h = min(h, h_d - y)
+        if frame_shape is not None and frame_shape[0] > 0 and frame_shape[1] > 0:
+            fh, fw = frame_shape
+            if (fh, fw) != (h_d, w_d):
+                sx = w_d / float(fw)
+                sy = h_d / float(fh)
+                x = round(x * sx)
+                y = round(y * sy)
+                w = round(w * sx)
+                h = round(h * sy)
 
-        if w <= 0 or h <= 0:
-            return 0.5
+        x = max(0, min(int(x), w_d - 1))
+        y = max(0, min(int(y), h_d - 1))
+        w = max(0, min(int(w), w_d - x))
+        h = max(0, min(int(h), h_d - y))
+        if w <= 2 or h <= 2:
+            return 0.5, None, False, None
 
-        face_depth = depth_frame[y:y+h, x:x+w]
+        face_depth = depth_frame[y : y + h, x : x + w]
+        depth_mm = face_depth.astype(np.float32)
+        if float(np.max(depth_mm)) > 8000.0:
+            # Decode Kinect v1 D13P3 packed millimeter values (upper 13 bits)
+            depth_mm = (face_depth.astype(np.uint16) >> 3).astype(np.float32)
 
-        # Filter out invalid depth values
-        valid_depth = face_depth[face_depth > 0]
+        valid_mask = (depth_mm >= 350.0) & (depth_mm <= 4500.0)
+        valid_count = int(np.count_nonzero(valid_mask))
+        if valid_count < 64:
+            return 0.5, None, False, None
 
-        if len(valid_depth) < 100:
-            return 0.5  # Not enough depth data
+        yy, xx = np.nonzero(valid_mask)
+        zz = depth_mm[yy, xx].astype(np.float64)
+        u = (xx.astype(np.float64) / max(1.0, w - 1)) - 0.5
+        v = (yy.astype(np.float64) / max(1.0, h - 1)) - 0.5
 
-        # Real faces have depth variance (nose closer than ears)
-        depth_variance = np.std(valid_depth)
+        # Least-squares plane z = a*u + b*v + c catches tilted flat screens as well as perpendicular photos
+        design = np.column_stack([u, v, np.ones_like(u)])
+        coeffs, _, _, _ = np.linalg.lstsq(design, zz, rcond=None)
+        residuals = zz - (design @ coeffs)
+        residual_rms_mm = float(np.sqrt(np.mean(residuals * residuals)))
 
-        # Real faces typically have 50-300mm depth variance
-        # Flat photos have < 20mm variance
-        if depth_variance < 20:
-            return 0.1  # Flat - likely photo
-        elif depth_variance > 500:
-            return 0.4  # Too much - noisy
-        else:
-            return 0.95  # Good 3D variance
+        if residual_rms_mm < 5.0 or residual_rms_mm > 180.0:
+            return 0.0, residual_rms_mm, True, "flat_or_invalid_3d_surface"
+
+        score = float(min(1.0, 0.72 + (min(residual_rms_mm, 35.0) - 5.0) / 100.0))
+        return score, residual_rms_mm, False, None
+
+    def _check_depth(self, depth_frame: np.ndarray, bbox: tuple) -> float:
+        """Verify 3D depth using Kinect depth camera (float score helper)."""
+        score, _, _, _ = self.analyze_depth_surface(depth_frame, bbox)
+        return score
 
     def clear_history(self, track_id: int | None = None) -> None:
         """Clear tracking history."""
@@ -388,6 +433,82 @@ class LivenessDetector:
         else:
             self._blink_history.clear()
             self._movement_history.clear()
+
+
+class ActiveChallengeManager:
+    """Issues single-use, time-bounded active pose/speech challenges for generic webcams."""
+
+    _POSES = ("turn_left", "turn_right", "nod_down", "look_up")
+    _PHRASES = (
+        "sovereign starlight verification",
+        "obsidian harbor seven",
+        "kinetic prism horizon",
+        "azure falcon nine",
+    )
+
+    def __init__(self, ttl_seconds: float = 30.0) -> None:
+        self.ttl_seconds = max(5.0, float(ttl_seconds))
+        self._challenges: dict[str, dict[str, Any]] = {}
+
+    def issue_challenge(self, subject_hint: str = "user") -> dict[str, Any]:
+        now = time.time()
+        self._prune_expired(now)
+        cid = secrets.token_hex(12)
+        pose_seq = [secrets.choice(self._POSES), secrets.choice(self._POSES)]
+        if pose_seq[1] == pose_seq[0]:
+            pose_seq[1] = self._POSES[(self._POSES.index(pose_seq[0]) + 1) % len(self._POSES)]
+        phrase = f"{secrets.choice(self._PHRASES)} {secrets.randbelow(900) + 100}"
+        record = {
+            "challenge_id": cid,
+            "subject_hint": subject_hint,
+            "nonce": secrets.token_hex(8),
+            "pose_sequence": pose_seq,
+            "spoken_phrase": phrase,
+            "expires_at": now + self.ttl_seconds,
+            "used": False,
+        }
+        self._challenges[cid] = record
+        return dict(record)
+
+    def verify_challenge(
+        self,
+        challenge_id: str,
+        *,
+        observed_poses: list[str] | None = None,
+        spoken_transcript: str | None = None,
+    ) -> dict[str, Any]:
+        now = time.time()
+        self._prune_expired(now)
+        rec = self._challenges.get(challenge_id)
+        if rec is None:
+            return {"passed": False, "reason": "unknown_or_expired_challenge"}
+        if rec["used"]:
+            return {"passed": False, "reason": "challenge_already_used"}
+        if now > rec["expires_at"]:
+            self._challenges.pop(challenge_id, None)
+            return {"passed": False, "reason": "challenge_expired"}
+
+        poses = [p.strip().lower() for p in (observed_poses or [])]
+        expected_poses = rec["pose_sequence"]
+        idx = 0
+        for p in poses:
+            if idx < len(expected_poses) and p == expected_poses[idx]:
+                idx += 1
+        poses_ok = idx == len(expected_poses)
+
+        transcript_norm = " ".join((spoken_transcript or "").lower().split())
+        phrase_ok = rec["spoken_phrase"] in transcript_norm
+        rec["used"] = True
+
+        passed = poses_ok and phrase_ok
+        reason = "verified" if passed else ("pose_mismatch" if not poses_ok else "phrase_mismatch")
+        return {"passed": passed, "reason": reason, "challenge_id": challenge_id}
+
+    def _prune_expired(self, now: float) -> None:
+        expired = [k for k, v in self._challenges.items() if now > v["expires_at"] or v["used"]]
+        for k in expired[:256]:
+            if now > self._challenges[k]["expires_at"]:
+                self._challenges.pop(k, None)
 
 
 # Global instance

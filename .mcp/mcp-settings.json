@@ -3,98 +3,98 @@
     "goliath": {
       "command": "G:\\Program Files\\Python314\\python.exe",
       "args": [
-        "D:\\Projects\\.mcp\\goliath\\server.py"
+        "D:\\Projects\\impressioncore\\.mcp\\goliath\\server.py"
       ],
-      "cwd": "D:\\Projects\\.mcp\\goliath",
+      "cwd": "D:\\Projects\\impressioncore\\.mcp\\goliath",
       "env": {
         "PYTHONIOENCODING": "utf-8",
         "PYTHONUTF8": "1",
         "GOLIATH_DEBUG": "1",
-        "PYTHONPATH": "D:\\Projects\\.mcp\\goliath;D:\\Projects\\.mcp"
+        "PYTHONPATH": "D:\\Projects\\impressioncore\\.mcp\\goliath;D:\\Projects\\impressioncore\\.mcp"
       }
     },
     "ids": {
       "command": "G:\\Program Files\\Python314\\python.exe",
       "args": [
-        "D:\\Projects\\.mcp\\ids\\server_ai_enhanced.py"
+        "D:\\Projects\\impressioncore\\.mcp\\ids\\server_ai_enhanced.py"
       ],
-      "cwd": "D:\\Projects\\.mcp\\ids",
+      "cwd": "D:\\Projects\\impressioncore\\.mcp\\ids",
       "env": {
         "PYTHONIOENCODING": "utf-8",
         "PYTHONUTF8": "1",
-        "PYTHONPATH": "D:\\Projects\\.mcp\\ids;D:\\Projects\\.mcp"
+        "PYTHONPATH": "D:\\Projects\\impressioncore\\.mcp\\ids;D:\\Projects\\impressioncore\\.mcp"
       }
     },
     "eds": {
       "command": "G:\\Program Files\\Python314\\python.exe",
       "args": [
-        "D:\\Projects\\.mcp\\eds\\server_enhanced.py"
+        "D:\\Projects\\impressioncore\\.mcp\\eds\\server_enhanced.py"
       ],
-      "cwd": "D:\\Projects\\.mcp\\eds",
+      "cwd": "D:\\Projects\\impressioncore\\.mcp\\eds",
       "env": {
         "PYTHONIOENCODING": "utf-8",
         "PYTHONUTF8": "1",
-        "PYTHONPATH": "D:\\Projects\\.mcp\\eds;D:\\Projects\\.mcp"
+        "PYTHONPATH": "D:\\Projects\\impressioncore\\.mcp\\eds;D:\\Projects\\impressioncore\\.mcp"
       }
     },
     "ipa": {
       "command": "G:\\Program Files\\Python314\\python.exe",
       "args": [
-        "D:\\Projects\\.mcp\\ipa\\server_ultimate.py"
+        "D:\\Projects\\impressioncore\\.mcp\\ipa\\server_ultimate.py"
       ],
-      "cwd": "D:\\Projects\\.mcp\\ipa",
+      "cwd": "D:\\Projects\\impressioncore\\.mcp\\ipa",
       "env": {
         "PYTHONIOENCODING": "utf-8",
         "PYTHONUTF8": "1",
-        "PYTHONPATH": "D:\\Projects\\.mcp\\ipa;D:\\Projects\\.mcp"
+        "PYTHONPATH": "D:\\Projects\\impressioncore\\.mcp\\ipa;D:\\Projects\\impressioncore\\.mcp"
       }
     },
     "vrgc": {
       "command": "G:\\Program Files\\Python314\\python.exe",
       "args": [
-        "D:\\Projects\\.mcp\\vrgc\\server_enhanced.py"
+        "D:\\Projects\\impressioncore\\.mcp\\vrgc\\server_enhanced.py"
       ],
-      "cwd": "D:\\Projects\\.mcp\\vrgc",
+      "cwd": "D:\\Projects\\impressioncore\\.mcp\\vrgc",
       "env": {
         "PYTHONIOENCODING": "utf-8",
         "PYTHONUTF8": "1",
-        "PYTHONPATH": "D:\\Projects\\.mcp\\vrgc;D:\\Projects\\.mcp"
+        "PYTHONPATH": "D:\\Projects\\impressioncore\\.mcp\\vrgc;D:\\Projects\\impressioncore\\.mcp"
       }
     },
     "dpa": {
       "command": "G:\\Program Files\\Python314\\python.exe",
       "args": [
-        "D:\\Projects\\.mcp\\dpa\\server.py"
+        "D:\\Projects\\impressioncore\\.mcp\\dpa\\server.py"
       ],
-      "cwd": "D:\\Projects\\.mcp\\dpa",
+      "cwd": "D:\\Projects\\impressioncore\\.mcp\\dpa",
       "env": {
         "PYTHONIOENCODING": "utf-8",
         "PYTHONUTF8": "1",
-        "PYTHONPATH": "D:\\Projects\\.mcp\\dpa;D:\\Projects\\.mcp"
+        "PYTHONPATH": "D:\\Projects\\impressioncore\\.mcp\\dpa;D:\\Projects\\impressioncore\\.mcp"
       }
     },
     "web-search": {
       "command": "G:\\Program Files\\Python314\\python.exe",
       "args": [
-        "D:\\Projects\\.mcp\\web-search\\server.py"
+        "D:\\Projects\\impressioncore\\.mcp\\web-search\\server.py"
       ],
-      "cwd": "D:\\Projects\\.mcp\\web-search",
+      "cwd": "D:\\Projects\\impressioncore\\.mcp\\web-search",
       "env": {
         "PYTHONIOENCODING": "utf-8",
         "PYTHONUTF8": "1",
-        "PYTHONPATH": "D:\\Projects\\.mcp\\web-search;D:\\Projects\\.mcp"
+        "PYTHONPATH": "D:\\Projects\\impressioncore\\.mcp\\web-search;D:\\Projects\\impressioncore\\.mcp"
       }
     },
     "loc": {
       "command": "G:\\Program Files\\Python314\\python.exe",
       "args": [
-        "D:\\Projects\\.mcp\\loc\\server.py"
+        "D:\\Projects\\impressioncore\\.mcp\\loc\\server.py"
       ],
-      "cwd": "D:\\Projects\\.mcp\\loc",
+      "cwd": "D:\\Projects\\impressioncore\\.mcp\\loc",
       "env": {
         "PYTHONIOENCODING": "utf-8",
         "PYTHONUTF8": "1",
-        "PYTHONPATH": "D:\\Projects\\.mcp\\loc;D:\\Projects\\.mcp"
+        "PYTHONPATH": "D:\\Projects\\impressioncore\\.mcp\\loc;D:\\Projects\\impressioncore\\.mcp"
       }
     }
   }

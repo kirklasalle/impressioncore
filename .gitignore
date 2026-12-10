@@ -60,6 +60,14 @@ test_outputs/
 logs/
 checkpoints/
 models/
+!src/models/
+src/models/*
+!src/models/layers/
+src/models/layers/*
+!src/models/layers/mhc.py
+!src/core/models/
+src/core/models/*
+!src/core/models/impressioncore_b3_architecture.py
 static/
 production_packages/
 rag_library/
@@ -142,3 +150,14 @@ src/memlog/b3_phase1b_analysis_data_*.json
 src/dev_tools/validation/f_drive_*.json
 docs/analysis_reports/comprehensive_model_analysis/f_drive_*
 docs/reports/f_drive_*
+
+# Runtime biometric captures and voice recordings (never commit user media)
+src/interfaces/web_client/public/captures/*.jpg
+src/interfaces/web_client/public/captures/*.png
+src/interfaces/web_client/public/voice_recordings/*.webm
+src/interfaces/web_client/public/voice_recordings/*.wav
+static/audio_cache/
+static/avatar_meshes/
+static/voices/
+static/virtual_id_vault/
+data/voice_datasets/

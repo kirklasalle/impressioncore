@@ -1,4 +1,4 @@
-export const runtimePaths = ['/v1', '/ws', '/audio', '/captures', '/voice_recordings', '/health', '/static', '/system_monitor.html'];
+export const runtimePaths = ['/v1', '/ws', '/audio', '/avatar_meshes', '/captures', '/voice_recordings', '/health', '/static', '/system_monitor.html'];
 
 export function isRuntimePath(url = '') {
     return runtimePaths.some(path => url === path || url.startsWith(`${path}/`) || url.startsWith(`${path}?`));

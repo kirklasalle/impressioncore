@@ -63,6 +63,9 @@ const useTelemetry = (url) => {
 };
 
 import NeuralFaceMesh from './components/NeuralFaceMesh';
+import LivingAvatarCanvas from './components/LivingAvatarCanvas';
+import DuplexVoiceBar from './components/DuplexVoiceBar';
+import VirtualIdVoiceModal from './components/VirtualIdVoiceModal';
 
 const NeuralSkeleton = memo(({ skeleton }) => {
     if (!skeleton || !skeleton.joints) return null;
@@ -311,23 +314,23 @@ const HappyFace = memo(({ expression, telemetry, talking }) => {
     );
 });
 
-const AvatarPanel = memo(({ active, onToggle, telemetry, selectedAvatar, onAvatarChange, expression, talking, skeleton }) => {
+const AvatarPanel = memo(({ active, onToggle, telemetry, selectedAvatar, onAvatarChange, expression, talking, skeleton, visemeSignal, onLivingStateChange }) => {
     const [isMinimized, setIsMinimized] = useState(false);
 
     return (
-        <div className="flex flex-col gap-3 bg-ic-surface/80 p-3 rounded-lg border border-accent-indigo/40 shadow-lg shadow-accent-indigo/10 shrink-0 transition-all duration-300">
+        <div className="flex flex-col gap-3 bg-ic-surface/80 p-3 rounded-lg border border-accent-cyan/40 shadow-lg shadow-accent-cyan/10 shrink-0 transition-all duration-300">
             {/* Header with Toggle & Selection */}
-            <div className="flex flex-col gap-2 bg-black/40 p-1.5 rounded border border-accent-indigo/30">
+            <div className="flex flex-col gap-2 bg-black/40 p-1.5 rounded border border-accent-cyan/30">
                 <div className="flex justify-between items-center">
-                    <h3 className="text-[10px] text-accent-indigo uppercase tracking-widest flex items-center gap-2 font-bold cursor-pointer" onClick={() => setIsMinimized(!isMinimized)}>
-                        <BrainCircuit className="w-3 h-3" /> Sensory Avatar
+                    <h3 className="text-[10px] text-accent-cyan uppercase tracking-widest flex items-center gap-2 font-bold cursor-pointer" onClick={() => setIsMinimized(!isMinimized)}>
+                        <BrainCircuit className="w-3 h-3" /> Living Avatar
                         {isMinimized ? <ChevronDown className="w-3 h-3 opacity-50" /> : <ChevronUp className="w-3 h-3 opacity-50" />}
                     </h3>
                     <button
                         onClick={onToggle}
                         className={cn(
                             "px-2 py-0.5 rounded text-[9px] font-bold transition-all uppercase border",
-                            active ? "bg-accent-indigo/20 text-accent-indigo border-accent-indigo/50 hover:bg-accent-indigo/30" :
+                            active ? "bg-accent-cyan/20 text-accent-cyan border-accent-cyan/50 hover:bg-accent-cyan/30" :
                                 "bg-ic-card text-txt-secondary border-ic-border hover:bg-ic-hover hover:text-txt-primary"
                         )}
                     >
@@ -336,13 +339,14 @@ const AvatarPanel = memo(({ active, onToggle, telemetry, selectedAvatar, onAvata
                 </div>
 
                 {!isMinimized && (
-                    <div className="flex items-center gap-2 mt-1 border-t border-accent-indigo/20 pt-1.5 animate-in slide-in-from-top-2 duration-300">
-                        <label className="text-[8px] text-accent-indigo font-bold uppercase shrink-0">Selection:</label>
+                    <div className="flex items-center gap-2 mt-1 border-t border-accent-cyan/20 pt-1.5 animate-in slide-in-from-top-2 duration-300">
+                        <label className="text-[8px] text-accent-cyan font-bold uppercase shrink-0">Selection:</label>
                         <select
                             value={selectedAvatar}
                             onChange={(e) => onAvatarChange(e.target.value)}
-                            className="bg-black/60 border border-accent-indigo/30 text-[9px] text-accent-indigo rounded px-1 py-0.5 flex-1 outline-none focus:border-accent-indigo"
+                            className="bg-black/60 border border-accent-cyan/30 text-[9px] text-accent-cyan rounded px-1 py-0.5 flex-1 outline-none focus:border-accent-cyan"
                         >
+                            <option value="living">Living Avatar (3D / Photoreal)</option>
                             <option value="wireframe">Facial Wiremapping (Live)</option>
                             <option value="happyface">Happyface (Emoji)</option>
                         </select>
@@ -353,12 +357,29 @@ const AvatarPanel = memo(({ active, onToggle, telemetry, selectedAvatar, onAvata
             {/* Main Content (Minimized Hide) */}
             {!isMinimized && (
                 <div className="flex flex-col gap-3 animate-in fade-in duration-300">
-                    <div className="relative h-48 bg-black/60 rounded border border-accent-indigo/30 flex items-center justify-center overflow-hidden">
+                    <div className={cn(
+                        "relative bg-black/60 rounded border border-accent-cyan/30 flex items-center justify-center overflow-hidden",
+                        active && selectedAvatar === 'living' ? "h-auto" : "h-48"
+                    )}>
                         {!active ? (
-                            <div className="flex flex-col items-center gap-2 opacity-40">
-                                <ShieldCheck className="w-8 h-8 text-txt-muted" />
-                                <span className="text-[9px] text-txt-muted uppercase tracking-widest font-bold">Avatar Standby</span>
+                            <div className="flex flex-col items-center gap-2">
+                                <ShieldCheck className="w-8 h-8 text-txt-muted opacity-50" />
+                                <span className="text-[9px] text-txt-muted uppercase tracking-widest font-bold opacity-60">Avatar Standby</span>
+                                <button
+                                    type="button"
+                                    onClick={onToggle}
+                                    className="px-2.5 py-1 rounded border border-cyan-500/60 bg-cyan-950/50 text-[10px] font-bold uppercase text-cyan-300 hover:bg-cyan-900/60"
+                                >
+                                    Activate Living Avatar
+                                </button>
                             </div>
+                        ) : selectedAvatar === 'living' ? (
+                            <LivingAvatarCanvas
+                                compact
+                                visemeSignal={visemeSignal}
+                                onStateChange={onLivingStateChange}
+                                className="w-full border-0"
+                            />
                         ) : selectedAvatar === 'happyface' ? (
                             <HappyFace expression={expression} telemetry={telemetry} talking={talking} />
                         ) : (
@@ -373,12 +394,12 @@ const AvatarPanel = memo(({ active, onToggle, telemetry, selectedAvatar, onAvata
 
                                 {/* Engagement Scope Overlay (Preserved) */}
                                 <div className="absolute bottom-2 left-2 flex flex-col gap-1 z-10">
-                                    <span className="text-[8px] text-accent-indigo/60 uppercase font-bold tracking-tighter">Engagement Scope</span>
+                                    <span className="text-[8px] text-accent-cyan/60 uppercase font-bold tracking-tighter">Engagement Scope</span>
                                     <div className="flex items-center gap-1">
                                         <div className="w-20 h-1 bg-ic-card rounded-full overflow-hidden">
-                                            <div className="h-full bg-accent-indigo" style={{ width: `${(telemetry?.hcep?.interest_score ?? 0) * 100}%` }} />
+                                            <div className="h-full bg-accent-cyan" style={{ width: `${(telemetry?.hcep?.interest_score ?? 0) * 100}%` }} />
                                         </div>
-                                        <span className="text-[8px] text-accent-indigo font-mono">{(telemetry?.hcep?.interest_score ?? 0).toFixed(2)}</span>
+                                        <span className="text-[8px] text-accent-cyan font-mono">{(telemetry?.hcep?.interest_score ?? 0).toFixed(2)}</span>
                                     </div>
                                 </div>
                                 <div className="absolute top-2 right-2 text-[8px] text-accent-cyan/40 font-mono uppercase z-10 flex flex-col items-end">
@@ -390,7 +411,7 @@ const AvatarPanel = memo(({ active, onToggle, telemetry, selectedAvatar, onAvata
                     </div>
 
                     <div className="text-[8px] text-txt-muted uppercase tracking-tighter text-center italic mt-1">
-                        {active ? `Integrated Visualization: ${selectedAvatar === 'wireframe' ? 'Neural Skeleton' : 'Happyface'}` : "Enable Avatar to visualize system states"}
+                        {active ? `Integrated Visualization: ${selectedAvatar === 'living' ? 'Living Dual-Mode Twin' : selectedAvatar === 'wireframe' ? 'Neural Skeleton' : 'Happyface'}` : "Enable Avatar to visualize system states"}
                     </div>
                 </div>
             )}
@@ -2603,9 +2624,13 @@ function App() {
     const { skeleton: rtSkeleton, connected: skeletonWsConnected } = useSkeletonWebSocket(visionActive);
     const [skeletonMode, setSkeletonMode] = useState('overlay'); // 'overlay' or '3D'
     const [avatarActive, setAvatarActive] = useState(false);
-    const [selectedAvatar, setSelectedAvatar] = useState('wireframe');
+    const [selectedAvatar, setSelectedAvatar] = useState('living');
     const [currentExpression, setCurrentExpression] = useState('NEUTRAL');
     const [isTalking, setIsTalking] = useState(false);
+    const [showVirtualIdModal, setShowVirtualIdModal] = useState(false);
+    const [latestVisemeSignal, setLatestVisemeSignal] = useState(null);
+    const [latestAvatarState, setLatestAvatarState] = useState(null);
+    const duplexStreamMsgIdRef = useRef(null);
 
     // Client-Side Gesture Detection (Low Latency)
     useEffect(() => {
@@ -3591,10 +3616,16 @@ function App() {
                     <IntelligencePanel status={modelStatus} />
                     {connectionError && <div role="alert" className="px-4 py-2 text-red-300 text-sm">{connectionError}</div>}
                     <CaptureControls state={captureState} busy={captureBusy} onToggle={toggleCapture} unavailable={!!connectionError} />
-                    <div className="flex justify-end px-4 pb-3">
+                    <div className="flex justify-end gap-2 px-4 pb-3">
+                        <button
+                            onClick={() => setShowVirtualIdModal(true)}
+                            className="px-3 py-1.5 bg-emerald-950/60 hover:bg-emerald-900/70 text-emerald-300 text-[10px] font-bold rounded-lg border border-emerald-500/40 transition-all flex items-center gap-2 uppercase tracking-wider"
+                        >
+                            <ShieldCheck className="w-3 h-3" /> Virtual ID &amp; Voice
+                        </button>
                         <button
                             onClick={() => setActivePage(activePage === 'main' ? 'config' : 'main')}
-                            className="px-3 py-1.5 bg-accent-indigo/20 hover:bg-accent-indigo/40 text-accent-indigo text-[10px] font-bold rounded-lg border border-accent-indigo/30 transition-all flex items-center gap-2 uppercase tracking-wider"
+                            className="px-3 py-1.5 bg-accent-cyan/20 hover:bg-accent-cyan/40 text-accent-cyan text-[10px] font-bold rounded-lg border border-accent-cyan/30 transition-all flex items-center gap-2 uppercase tracking-wider"
                         >
                             <Settings className="w-3 h-3" /> {activePage === 'main' ? 'Configuration' : 'Back To Main'}
                         </button>
@@ -4105,6 +4136,60 @@ function App() {
 
                         {/* Input Bar */}
                         <div className="p-4 border-t border-accent-cyan/30 bg-black/60 backdrop-blur shrink-0">
+                            <DuplexVoiceBar
+                                onLog={addLog}
+                                onViseme={(sig) => {
+                                    setLatestVisemeSignal(sig);
+                                    setIsTalking(Boolean(sig?.speaking));
+                                }}
+                                onUserTranscript={(text) => {
+                                    setMessages((prev) => [
+                                        ...prev,
+                                        { role: 'user', content: text, timestamp: new Date() },
+                                    ]);
+                                }}
+                                onAssistantDelta={(delta, turnId) => {
+                                    const streamId = `duplex-${turnId}`;
+                                    duplexStreamMsgIdRef.current = streamId;
+                                    setMessages((prev) => {
+                                        const idx = prev.findIndex((m) => m.id === streamId);
+                                        if (idx === -1) {
+                                            return [
+                                                ...prev,
+                                                {
+                                                    id: streamId,
+                                                    role: 'assistant',
+                                                    content: delta,
+                                                    streaming: true,
+                                                    timestamp: new Date(),
+                                                },
+                                            ];
+                                        }
+                                        return prev.map((m) =>
+                                            m.id === streamId ? { ...m, content: `${m.content}${delta}` } : m,
+                                        );
+                                    });
+                                }}
+                                onAssistantDone={(finalText, turnId, cancelled) => {
+                                    const streamId = `duplex-${turnId}`;
+                                    if (duplexStreamMsgIdRef.current === streamId) {
+                                        duplexStreamMsgIdRef.current = null;
+                                    }
+                                    setIsTalking(false);
+                                    setMessages((prev) =>
+                                        prev.map((m) =>
+                                            m.id === streamId
+                                                ? {
+                                                      ...m,
+                                                      content: finalText || m.content,
+                                                      streaming: false,
+                                                      contentSuffix: cancelled ? ' [interrupted]' : undefined,
+                                                  }
+                                                : m,
+                                        ),
+                                    );
+                                }}
+                            />
                             <div className="max-w-4xl mx-auto flex gap-4 items-center">
                                 <button
                                     onClick={toggleVoice}
@@ -4191,6 +4276,8 @@ function App() {
                             expression={currentExpression}
                             talking={isTalking}
                             skeleton={rtSkeleton}
+                            visemeSignal={latestVisemeSignal}
+                            onLivingStateChange={setLatestAvatarState}
                         />
 
                         <button
@@ -4298,6 +4385,14 @@ function App() {
                         captureState={captureState}
                         captureBusy={captureBusy}
                         onCaptureToggle={toggleCapture}
+                    />
+
+                    {/* Official Virtual ID & Sovereign Voice Studio Modal */}
+                    <VirtualIdVoiceModal
+                        isOpen={showVirtualIdModal}
+                        onClose={() => setShowVirtualIdModal(false)}
+                        latestFusionSha256={latestAvatarState?.fusion_mesh_sha256 || null}
+                        onLog={addLog}
                     />
 
                     {/* Lightbox Modal */}

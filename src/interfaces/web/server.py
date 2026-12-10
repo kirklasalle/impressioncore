@@ -84,9 +84,9 @@ def create_app() -> Flask:
         g.start_time = time.time()
         logger.info(f"Trace Request: {request.remote_addr} - {request.method} {request.path}")
         api_key = os.environ.get("IMPRESSIONCORE_API_KEY", "").strip()
-        if api_key and request.path.startswith("/api/") and request.method != "OPTIONS":
+        if request.path.startswith("/api/") and request.method != "OPTIONS":
             supplied = request.headers.get("X-API-Key", "")
-            has_key = bool(supplied) and hmac.compare_digest(supplied.encode(), api_key.encode())
+            has_key = bool(api_key) and bool(supplied) and hmac.compare_digest(supplied.encode(), api_key.encode())
             if not has_key and "user" not in session:
                 return jsonify({"success": False, "error": "Invalid or missing Builder API credentials"}), 401
 

@@ -19,10 +19,11 @@ Author: ImpressionCore Team
 Created: January 2026
 """
 
+import json
 import logging
 import os
-import pickle
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 
@@ -83,12 +84,12 @@ class FaceIdentityManager:
     # Lower is more strict
     DEFAULT_THRESHOLD = 0.6
 
-    def __init__(self, database_path: str = "face_identities.pkl"):
+    def __init__(self, database_path: str = "face_identities.json"):
         """
         Initialize the Face Identity Manager.
 
         Args:
-            database_path: Path to persistent face database
+            database_path: Path to persistent JSON face database
         """
         self.database_path = database_path
         self.identities: list[FaceEmbedding] = []
@@ -100,11 +101,19 @@ class FaceIdentityManager:
         logger.info(f"FaceIdentityManager initialized with {len(self.identities)} identities")
 
     def _load_database(self):
-        """Load identities from persistent storage"""
+        """Load identities from persistent JSON storage (refusing unsafe pickle files)."""
+        db_path = Path(self.database_path)
+        if db_path.suffix.lower() == ".pkl":
+            logger.error(
+                "Refusing unsafe pickle face database '%s'; migrate to .json storage.",
+                self.database_path,
+            )
+            self.identities = []
+            return
         if os.path.exists(self.database_path):
             try:
-                with open(self.database_path, 'rb') as f:
-                    data = pickle.load(f)
+                with open(self.database_path, encoding="utf-8") as f:
+                    data = json.load(f)
                 self.identities = [FaceEmbedding.from_dict(d) for d in data]
                 logger.info(f"Loaded {len(self.identities)} identities from {self.database_path}")
             except Exception as e:
@@ -112,11 +121,20 @@ class FaceIdentityManager:
                 self.identities = []
 
     def _save_database(self):
-        """Save identities to persistent storage"""
+        """Save identities to persistent JSON storage."""
+        db_path = Path(self.database_path)
+        if db_path.suffix.lower() == ".pkl":
+            logger.error(
+                "Refusing to write unsafe pickle face database '%s'; use a .json path.",
+                self.database_path,
+            )
+            return
         try:
             data = [emb.to_dict() for emb in self.identities]
-            with open(self.database_path, 'wb') as f:
-                pickle.dump(data, f)
+            if db_path.parent and str(db_path.parent) != ".":
+                db_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.database_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
             logger.debug(f"Saved {len(self.identities)} identities to {self.database_path}")
         except Exception as e:
             logger.error(f"Failed to save identity database: {e}")
@@ -292,7 +310,7 @@ class KinectFaceRecognizer:
     Combines head tracking with facial recognition.
     """
 
-    def __init__(self, controller, database_path: str = "kinect_faces.pkl"):
+    def __init__(self, controller, database_path: str = "kinect_faces.json"):
         """
         Args:
             controller: KinectController instance
@@ -376,5 +394,5 @@ if __name__ == "__main__":
     print("Face Identity Manager Test")
     print(f"Face recognition library: {FACE_LIB or 'None (install face_recognition)'}")
 
-    manager = FaceIdentityManager("test_faces.pkl")
+    manager = FaceIdentityManager("test_faces.json")
     print(f"Registered identities: {manager.list_identities()}")

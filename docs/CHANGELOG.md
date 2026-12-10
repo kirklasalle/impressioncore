@@ -5,6 +5,56 @@
 This file is a mirror. Canonical changelog: docs/reference/CHANGELOG.md.
 Sync policy: docs/process/DOCUMENTATION_CANONICALIZATION_PLAN_20260718.md.
 
+
+## [1.0.6] - 2026-12-09
+
+See the [canonical changelog](reference/CHANGELOG.md#106---2026-12-09) and
+[Factored R&D Architecture](architecture/FULL_DUPLEX_LIVING_AVATAR_RD_2026.md#12-phase-5-end-to-end-frontend-live-sensorviseme-bridge--sovereign-virtual-id-studio)
+for non-contending `VisionLayerSensorProvider`, server-side `/v1/audio/duplex` ->
+`LivingAvatarController` viseme/barge-in bridging, `use_live_sensor` Virtual ID capture,
+and full React UI integration (`LivingAvatarCanvas`, `DuplexVoiceBar`, `VirtualIdVoiceModal`)
+(**630 passed** in `src/tests/core/`, **33 passed** across Phase 0–5 suites, `vite v5.4.21` build
+**1417 modules**).
+
+
+## [1.0.5] - 2026-12-09
+
+See the [canonical changelog](reference/CHANGELOG.md#105---2026-12-09) and
+[Factored R&D Architecture](architecture/FULL_DUPLEX_LIVING_AVATAR_RD_2026.md#11-phase-4-neural-rd-b3-repairs-crit-02crit-04-bit-packed-turboquant-nov-02-4times-4-residual-mhc-nov-01--gcp-spot-lora-record)
+for true $4\times 4$ residual `ManifoldHyperConnection` (`NOV-01`), physical sub-byte bit-packed
+TurboQuant (`NOV-02`), native B3 repairs (`CRIT-02`–`CRIT-04`), and the GCP Spot LoRA pipeline
+(`627 passed` in `src/tests/core/`, `20 passed` in `test_b3_native_inference.py` + `test_turboquant_kv_cache.py`).
+
+
+## [1.0.4] - 2026-12-09
+
+See the [canonical changelog](reference/CHANGELOG.md#104---2026-12-09) and
+[Factored R&D Architecture](architecture/FULL_DUPLEX_LIVING_AVATAR_RD_2026.md#10-phase-3-sovereign-official-virtual-id-vault--gcp--local-piper-vits-voice-cloning-record)
+for hard 3D depth anti-spoofing veto (`liveness_detector.py`), 512-D/192-D biometric encoders,
+Windows DPAPI + AES-256-GCM + Ed25519 W3C `did:key` Virtual ID Vault, GCP → local zero-VRAM
+Piper VITS voice cloning (`voice_cloning_pipeline.py`), and `/v1/identity/*` + `/v1/voice/*`
+(`623 passed` in `src/tests/core/`).
+
+
+## [1.0.3] - 2026-12-09
+
+See the [canonical changelog](reference/CHANGELOG.md#103---2026-12-09) and
+[Factored R&D Architecture](architecture/FULL_DUPLEX_LIVING_AVATAR_RD_2026.md#9-phase-2-native-kinect-bridge-v20-spatial-audio-doa-truegaze-and-dual-mode-living-avatar-record)
+for compiled `bin/kinect_bridge_enhanced.dll` v2.0 (121-vertex Candide-3 + live `INuiAudioBeam`),
+`ISensorProvider`, 4-mic GCC-PHAT spatial DOA, `TrueGazeSolver`, `LivingAvatarController`,
+`/v1/avatar/*` + `WS /v1/avatar/stream`, and `LivingAvatarCanvas.jsx` (`618 passed` in `src/tests/core/`).
+
+
+## [1.0.2] - 2026-12-09
+
+See the [canonical changelog](reference/CHANGELOG.md#102---2026-12-09) and
+[Factored R&D Architecture](architecture/FULL_DUPLEX_LIVING_AVATAR_RD_2026.md#8-phase-0-sec-02-sec-06-and-phase-1-implementation--protocol-record)
+for `SEC-01`..`SEC-06` (including `git filter-branch` biometric history purge and
+`axios ^1.13.2` / `vite ^5.4.21` floors), Law 8 neutrality (`CognitiveState.DECEPTIVE`
+removed), real JSON-RPC 2.0 `MCPStdioSession`, and Phase 1 Full-Duplex `/v1/audio/duplex`
+(Silero VAD v6 + SSE/NDJSON LLM streaming + viseme TTS + barge-in cancellation).
+
+
 ## [1.0.1] - 2026-11-16
 
 See the [canonical changelog](reference/CHANGELOG.md#101---2026-11-16) and
@@ -26,6 +76,7 @@ remaining limits are in the [repair addendum](analysis_reports/BUILDER_PLATFORM_
 ## [Unreleased] - 2026-08-26
 
 ### Added & Governance
+
 - **10 Laws Authoritative Alignment:** Unified and standardized Kirk LaSalle's 10 Permanent Active Directives across all core governance, covenant, and architecture files (`COPILOT_SACRED_COVENANT.md`, `COPILOT_PRIME_DIRECTIVE.md`, `Permanent_Active_Directives.txt`, `src/interfaces/api_state.py`, `docs/developer/ARCHITECTURE.md`, `docs/reference/Permanent_Active_Directives.md`).
 - **Canonical Model Offering Presets:** Added full architecture and training definitions for `b1_39m` (B1 Hope 39M), `b2_50m` (B2 Insight 50M), `b3_504m` (B3 Apex 504M), and `b3_3b` (B3 Ultra 3B MoE) in `src/core/config/presets.py` and frontend `src/interfaces/builder_client/src/lib/constants.js`.
 - **Model Definition Auto-Population:** Enhanced React Builder client (`ModelDefinitionPage.jsx`) to auto-populate all architectural and training defaults dynamically when any preset profile is chosen.
@@ -37,6 +88,7 @@ remaining limits are in the [repair addendum](analysis_reports/BUILDER_PLATFORM_
 - **Automated Builder Verification Suite:** Authored `src/dev_tools/exercise_builder_site.py` for automated end-to-end exercising of all 9 builder site functions and real model build verification.
 
 ### Fixed & Security
+
 - Fixed sparse attention temporary module import in `src/core/attention/attention_manager.py`.
 - Enforced API key middleware authentication on `/v1/system/status` in `src/interfaces/triad_api.py`.
 - Updated Fourth Law enforcement phrasing across API state and reference directives.

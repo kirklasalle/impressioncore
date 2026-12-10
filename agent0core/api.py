@@ -7,7 +7,9 @@ Author: ImpressionCore Team
 Web API for Agent0Core with human-in-the-loop approval.
 """
 
+import asyncio
 import logging
+import os
 import sys
 import uuid
 from dataclasses import dataclass, field
@@ -145,13 +147,18 @@ def create_app() -> "FastAPI":
         version="1.0.0",
     )
 
-    # CORS — origins controlled by IMPRESSIONCORE_ALLOWED_ORIGINS env var
-    import os as _os
-    _allowed = _os.getenv("IMPRESSIONCORE_ALLOWED_ORIGINS", "").strip()
+    # CORS & Fail-closed API-key authentication
+    _allowed = os.getenv("IMPRESSIONCORE_ALLOWED_ORIGINS", "").strip()
     _origins = [o.strip() for o in _allowed.split(",") if o.strip()] if _allowed else [
         "http://localhost:3000", "http://localhost:5173", "http://localhost:8080",
         "http://127.0.0.1:3000", "http://127.0.0.1:5173", "http://127.0.0.1:8080",
     ]
+    from src.interfaces.runtime_access import RuntimeAccessMiddleware
+
+    app.add_middleware(
+        RuntimeAccessMiddleware,
+        key_provider=lambda: (os.getenv("IMPRESSIONCORE_API_KEY") or default_config.api_key or "").strip() or None,
+    )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=_origins,

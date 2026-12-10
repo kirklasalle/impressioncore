@@ -6,12 +6,14 @@ manages model loading/unloading, and handles LRU model eviction.
 Ported from Prism's TypeScript implementation.
 """
 
-import os
-import sys
-import time
+import collections
 import logging
+import os
+import re
 import subprocess
+import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -34,6 +36,9 @@ class LlamaModelSlot:
         self.gpu_layers: Optional[int] = None
         self.flash_attn: bool = False
         self.context_size: int = 4096
+        self.cache_type_k: str = "q8_0"
+        self.cache_type_v: str = "q8_0"
+        self.jinja: bool = True
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -52,6 +57,9 @@ class LlamaModelSlot:
             "gpuLayers": self.gpu_layers,
             "flashAttn": self.flash_attn,
             "contextSize": self.context_size,
+            "cacheTypeK": self.cache_type_k,
+            "cacheTypeV": self.cache_type_v,
+            "jinja": self.jinja,
         }
 
 class LlamaCppSupervisor:
@@ -110,8 +118,17 @@ class LlamaCppSupervisor:
             logger.warning(f"Error discovering local models: {e}")
             return []
 
+    _SAFE_ALIAS_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
     def get_model_path(self, alias: str) -> Optional[str]:
-        full_path = Path(self.models_dir) / f"{alias}.gguf"
+        if not isinstance(alias, str) or not self._SAFE_ALIAS_RE.fullmatch(alias):
+            logger.warning("Rejected unsafe model alias: %r", alias)
+            return None
+        base_dir = Path(self.models_dir).resolve()
+        full_path = (base_dir / f"{alias}.gguf").resolve(strict=False)
+        if not full_path.is_relative_to(base_dir):
+            logger.warning("Rejected out-of-root model path for alias: %r", alias)
+            return None
         return str(full_path) if full_path.exists() else None
 
     def get_port_for_alias(self, model_alias: str) -> Optional[int]:
@@ -132,12 +149,19 @@ class LlamaCppSupervisor:
         draft_min: int = 5,
         draft_p_min: float = 0.9,
         gpu_layers: Optional[int] = None,
-        flash_attn: bool = False
+        flash_attn: bool = False,
+        cache_type_k: str = "q8_0",
+        cache_type_v: str = "q8_0",
+        jinja: bool = True,
     ) -> Dict[str, Any]:
         """Loads a model into a slot. Evicts oldest slot using LRU if needed."""
-        # Ensure directory of model exists
-        if not os.path.exists(model_path):
+        base_dir = Path(self.models_dir).resolve()
+        resolved_model = Path(model_path).resolve(strict=False)
+        if not resolved_model.is_relative_to(base_dir):
+            raise ValueError(f"Model path outside allowed models directory: {model_path}")
+        if not resolved_model.exists():
             raise FileNotFoundError(f"Model file not found: {model_path}")
+        model_path = str(resolved_model)
 
         ctx_size = ctx_size or self.default_context
 
@@ -157,6 +181,9 @@ class LlamaCppSupervisor:
                         slot.gpu_layers = gpu_layers
                         slot.flash_attn = flash_attn
                         slot.context_size = ctx_size
+                        slot.cache_type_k = cache_type_k
+                        slot.cache_type_v = cache_type_v
+                        slot.jinja = jinja
                         # Start process in background
                         self._spawn_process(slot)
                     else:
@@ -189,6 +216,9 @@ class LlamaCppSupervisor:
             target_slot.gpu_layers = gpu_layers
             target_slot.flash_attn = flash_attn
             target_slot.context_size = ctx_size
+            target_slot.cache_type_k = cache_type_k
+            target_slot.cache_type_v = cache_type_v
+            target_slot.jinja = jinja
 
             self._spawn_process(target_slot)
             return target_slot.to_dict()
@@ -222,31 +252,27 @@ class LlamaCppSupervisor:
         slot.gpu_layers = None
         slot.flash_attn = False
         slot.context_size = self.default_context
+        slot.cache_type_k = "q8_0"
+        slot.cache_type_v = "q8_0"
+        slot.jinja = True
         return True
 
-    def _spawn_process(self, slot: LlamaModelSlot) -> None:
-        """Helper to spawn the llama-server process in a separate monitoring thread."""
-        thread = threading.Thread(
-            target=self._run_and_monitor_process,
-            args=(slot,),
-            daemon=True
-        )
-        thread.start()
-
-    def _run_and_monitor_process(self, slot: LlamaModelSlot) -> None:
-        is_ready = [False]
-        ready_event = threading.Event()
-        captured_logs = []
-
-        # Build args
+    def build_launch_args(self, slot: LlamaModelSlot) -> List[str]:
+        """Build loopback-pinned CLI arguments optimized for Pascal sm_61 inference."""
         args = [
             self.binary_path,
             "--model", slot.model_path,
             "--alias", slot.model_alias,
+            "--host", "127.0.0.1",
             "--port", str(slot.port),
             "--ctx-size", str(slot.context_size),
-            "--jinja"
         ]
+        if slot.jinja:
+            args.append("--jinja")
+        if slot.cache_type_k:
+            args.extend(["--cache-type-k", slot.cache_type_k])
+        if slot.cache_type_v:
+            args.extend(["--cache-type-v", slot.cache_type_v])
 
         # Speculative decoding
         if slot.draft_model_path:
@@ -261,16 +287,35 @@ class LlamaCppSupervisor:
         if slot.gpu_layers is not None:
             args.extend(["--n-gpu-layers", str(slot.gpu_layers)])
 
-        # Flash attention
+        # Flash attention (keep disabled by default on Pascal sm_61)
         if slot.flash_attn:
             args.append("--flash-attn")
 
         # Check for Multimodal Projector
-        if "vl" in slot.model_path.lower():
+        if slot.model_path and "vl" in slot.model_path.lower():
             model_dir = Path(slot.model_path).parent
             mmproj_path = model_dir / "mmproj-model-f16.gguf"
             if mmproj_path.exists():
                 args.extend(["--mmproj", str(mmproj_path)])
+
+        return args
+
+    def _spawn_process(self, slot: LlamaModelSlot) -> None:
+        """Helper to spawn the llama-server process in a separate monitoring thread."""
+        thread = threading.Thread(
+            target=self._run_and_monitor_process,
+            args=(slot,),
+            daemon=True
+        )
+        thread.start()
+
+    def _run_and_monitor_process(self, slot: LlamaModelSlot) -> None:
+        is_ready = [False]
+        ready_event = threading.Event()
+        captured_logs: collections.deque[str] = collections.deque(maxlen=500)
+
+        # Build args (bind loopback only)
+        args = self.build_launch_args(slot)
 
         logger.info(f"Spawning slot {slot.id} process: {' '.join(args)}")
 
@@ -328,7 +373,7 @@ class LlamaCppSupervisor:
                     proc.kill()
                 error_msg = "Timeout waiting for llama-server to report ready."
                 if captured_logs:
-                    error_msg += f" Last logs: {captured_logs[-5:]}"
+                    error_msg += f" Last logs: {list(captured_logs)[-5:]}"
                 raise TimeoutError(error_msg)
 
             # Process successfully launched

@@ -2,6 +2,7 @@ import json
 import os
 import time
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 try:
@@ -18,6 +19,23 @@ from src.orchestrator.message_protocol import pack_message
 from src.orchestrator.nexus_interpreter import NexusInterpreter
 from src.orchestrator.phoneme_utils import PhonemeProcessor
 from src.orchestrator.system_logger import log_event
+
+
+SAFE_LLM_NEXUS_COMMANDS: frozenset[str] = frozenset({
+    "LOG",
+    "TEACHER-GUIDANCE",
+    "MEMORY-SEARCH",
+    "MEMORY-RECALL",
+    "MEMORY-SUMMARY",
+    "SET-TEMP",
+    "GENERATE-IMAGE",
+    "DICT-LOOKUP",
+    "DICT-DEF",
+    "SYS-STAT",
+    "CONTEXT-SEARCH",
+    "CONTEXT-STATS",
+    "CONTEXT-LIST",
+})
 
 
 class MockBrainModel(nn.Module):
@@ -60,6 +78,19 @@ class UnifiedBrainTriad(nn.Module):
     Unified Wrapper for the Brain-Triad (Left, Right, Colossus).
     Presents a single generation interface to the outside world.
     """
+
+    @staticmethod
+    def _resolve_trust_remote_code(config: dict[str, Any], model_id: str) -> bool:
+        """Return whether remote model code execution is explicitly allowed."""
+        trusted_remote_models = {"OpenGVLab/InternVL2-1B"}
+        return bool(
+            config.get("trust_remote_code")
+            if "trust_remote_code" in config
+            else (
+                os.environ.get("IMPRESSIONCORE_TRUST_REMOTE_CODE") == "1"
+                or model_id in trusted_remote_models
+            )
+        )
 
     def __init__(self, config_path: str = "src/core/config/triad_config.json"):
         super().__init__()
@@ -122,16 +153,7 @@ class UnifiedBrainTriad(nn.Module):
         )
         tokenizer_source = self.config.get("tokenizer_path", model_id)
         model_revision = self.config.get("model_revision") or os.environ.get("IMPRESSIONCORE_MODEL_REVISION") or None
-        trusted_remote_models = {"OpenGVLab/InternVL2-1B"}
-        trust_remote_code = bool(
-            self.config.get("trust_remote_code")
-            if "trust_remote_code" in self.config
-            else (
-                os.environ.get("IMPRESSIONCORE_TRUST_REMOTE_CODE") == "1"
-                or model_id in trusted_remote_models
-                or os.path.isdir(str(model_id))
-            )
-        )
+        trust_remote_code = self._resolve_trust_remote_code(self.config, model_id)
         load_kwargs: dict[str, Any] = {"trust_remote_code": trust_remote_code}
         if model_revision:
             load_kwargs["revision"] = model_revision
@@ -346,42 +368,38 @@ class UnifiedBrainTriad(nn.Module):
             except Exception as e:
                 log_event("TRIAD", f"Vision Capture Failed: {e}", level="WARNING")
 
-        # 1.1 Snapshot Persistence (Saves vision_frames to disk for UI)
+        # 1.1 Snapshot Persistence (Opt-in via IMPRESSIONCORE_PERSIST_CAPTURES=1)
         if vision_frames:
             try:
-                snap_dir = r"d:\Projects\impressioncore\src\interfaces\web_client\public\captures"
-                if not os.path.exists(snap_dir):
+                self.snapshot_urls = []
+                persist_captures = os.environ.get("IMPRESSIONCORE_PERSIST_CAPTURES", "0") == "1"
+                if persist_captures:
+                    snap_dir = str(Path(__file__).resolve().parents[2] / "static" / "captures")
                     os.makedirs(snap_dir, exist_ok=True)
 
-                self.snapshot_urls = []
+                    # Capture IDs to snap
+                    if self.vision:
+                        ids_to_snap = [getattr(self.vision, 'active_cam_id', None)]
+                        if getattr(self.vision, 'active_cam_id2', None) is not None:
+                            ids_to_snap.append(self.vision.active_cam_id2)
+                    else:
+                        ids_to_snap = list(vision_frames.keys())
 
-                # Capture IDs to snap
-                if self.vision:
-                    ids_to_snap = [getattr(self.vision, 'active_cam_id', None)]
-                    if getattr(self.vision, 'active_cam_id2', None) is not None:
-                        ids_to_snap.append(self.vision.active_cam_id2)
-                else:
-                    # If vision not loaded, just snap whatever is in vision_frames (likely indices 0, 1)
-                    ids_to_snap = list(vision_frames.keys())
+                    ids_to_snap = list(dict.fromkeys([i for i in ids_to_snap if i is not None]))
+                    if not ids_to_snap and vision_frames:
+                        ids_to_snap = [next(iter(vision_frames.keys()))]
 
-                # Deduplicate and filter None
-                ids_to_snap = list(dict.fromkeys([i for i in ids_to_snap if i is not None]))
+                    for snap_idx in ids_to_snap:
+                        if snap_idx in vision_frames and cv2 is not None:
+                            snap_frame = vision_frames[snap_idx]
+                            timestamp = datetime.now().strftime("%H%M%S_%f")
+                            snap_filename = f"snap_{snap_idx}_{timestamp}.jpg"
+                            snap_path = os.path.join(snap_dir, snap_filename)
 
-                # Ensure we have something to snap if ids_to_snap is empty but vision_frames isn't
-                if not ids_to_snap and vision_frames:
-                    ids_to_snap = [next(iter(vision_frames.keys()))]
-
-                for snap_idx in ids_to_snap:
-                    if snap_idx in vision_frames:
-                        snap_frame = vision_frames[snap_idx]
-                        timestamp = datetime.now().strftime("%H%M%S_%f")
-                        snap_filename = f"snap_{snap_idx}_{timestamp}.jpg"
-                        snap_path = os.path.join(snap_dir, snap_filename)
-
-                        cv2.imwrite(snap_path, snap_frame)
-                        url = f"/captures/{snap_filename}"
-                        self.snapshot_urls.append(url)
-                        log_event("VISION", f"Snapshot {snap_idx} saved: {url}")
+                            cv2.imwrite(snap_path, snap_frame)
+                            url = f"/captures/{snap_filename}"
+                            self.snapshot_urls.append(url)
+                            log_event("VISION", f"Snapshot {snap_idx} saved: {url}")
 
                 # Legacy support for single URL (Primary)
                 self.snapshot_url = self.snapshot_urls[0] if self.snapshot_urls else None
@@ -444,12 +462,13 @@ class UnifiedBrainTriad(nn.Module):
                     has_visuals = True
 
             if has_visuals and hasattr(self, 'processor'):
-                # Augment System Prompt with Visual Awareness
-                if "You have visual perception" not in role_prompt:
-                    role_prompt += " You have visual perception. The user has provided an image/video frame."
+                # Augment System Prompt with Visual Awareness while preserving HCEP context
+                role_prompt_v = role_prompt_f
+                if "You have visual perception" not in role_prompt_v:
+                    role_prompt_v += " You have visual perception. The user has provided an image/video frame."
 
                 # Re-construct system header with updated role
-                full_prompt = f"<|im_start|>system\n{role_prompt}<|im_end|>\n"
+                full_prompt = f"<|im_start|>system\n{role_prompt_v}<|im_end|>\n"
 
                 # Re-add history
                 if history:
@@ -650,7 +669,11 @@ class UnifiedBrainTriad(nn.Module):
             matches = re.findall(s_expr_pattern, output)
             for cmd in matches:
                 try:
-                    result = self.nexus.execute(cmd)
+                    result = self.nexus.execute(
+                        cmd,
+                        allowed_functions=SAFE_LLM_NEXUS_COMMANDS,
+                        allow_file_ops=False,
+                    )
                     log_event("NEXUS-EXEC", f"Executed: {cmd} -> {result}")
                 except Exception as e:
                     log_event("NEXUS-EXEC", f"Execution Failed: {cmd} ({e})", level="ERROR")
@@ -663,22 +686,7 @@ class UnifiedBrainTriad(nn.Module):
 
         log_event("TRIAD", f"Affective State determined: {affective_state}")
 
-        # 6. Apply Pending Configuration Changes from the Nexus Queue
-        while self.nexus.output_queue:
-            action = self.nexus.output_queue.pop(0)
-            if action["action"] == "CONFIG" and action["key"] == "temperature":
-                target = action["target"].lower()
-                new_temp = action["value"]
-                log_event("TRIAD-CONF", f"Applying dynamic temperature: {target} -> {new_temp}")
-                # Note: Currently temperatures are passed per-call in _generate_module.
-                # In a more advanced version, we store these in a state dict.
-                # For this MVP, we log that the "intent" was captured.
-
-            elif action["action"] == "REQUEST":
-                log_event("TRIAD-REQ", f"Internal work request queued: {action['type']} for {action['target']}")
-
-        # 4. Nexus Output Processing (Commands generated during reasoning)
-        # Populate neural thought stream with reasoning trace
+        # 6. Process Pending Nexus Queue Actions (Config, Requests, Imagery) in a single pass
         nexus_logs = [
             f"🧠 LEFT [Logical]: {resp_left[:120]}..." if len(resp_left) > 120 else f"🧠 LEFT [Logical]: {resp_left}",
             f"🎨 RIGHT [Creative]: {resp_right[:120]}..." if len(resp_right) > 120 else f"🎨 RIGHT [Creative]: {resp_right}",
@@ -686,16 +694,20 @@ class UnifiedBrainTriad(nn.Module):
         ]
         generated_image_url = None
 
-        # Execute any Nexus commands that may have been embedded in Colossus's thought stream
-        # Or commands that were queued by the hemispheres.
-        # Check specifically for imagery requests.
         while self.nexus.output_queue:
             action = self.nexus.output_queue.pop(0)
-            if action["action"] == "GENERATE_IMAGE":
+            action_type = action.get("action")
+            if action_type == "CONFIG" and action.get("key") == "temperature":
+                target = str(action.get("target", "")).lower()
+                new_temp = action.get("value")
+                log_event("TRIAD-CONF", f"Applying dynamic temperature: {target} -> {new_temp}")
+            elif action_type == "REQUEST":
+                log_event("TRIAD-REQ", f"Internal work request queued: {action.get('type')} for {action.get('target')}")
+            elif action_type == "GENERATE_IMAGE":
                 log_event("TRIAD", f"Executing Nexus Imagery Request: {action['prompt']}")
                 generated_image_url = self.imager.generate(action["prompt"], action.get("params"))
             else:
-                nexus_logs.append(f"Command Executed: {action['action']}")
+                nexus_logs.append(f"Command Executed: {action_type}")
 
         # Final synthesizing of results
         return {
@@ -727,14 +739,13 @@ class UnifiedBrainTriad(nn.Module):
 
         import pyttsx3
 
-        # Generate unique filename
+        # Generate unique filename inside dedicated static/audio_cache directory
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         audio_filename = f"tts_{timestamp}.mp3"
-        audio_path = os.path.join("logs", audio_filename)
+        audio_cache_dir = str(Path(__file__).resolve().parents[2] / "static" / "audio_cache")
+        os.makedirs(audio_cache_dir, exist_ok=True)
+        audio_path = os.path.join(audio_cache_dir, audio_filename)
         self.last_audio_url = f"/audio/{audio_filename}"  # Store for API access
-
-        # Ensure logs directory exists
-        os.makedirs("logs", exist_ok=True)
 
         try:
             engine = pyttsx3.init()
@@ -844,6 +855,8 @@ class UnifiedBrainTriad(nn.Module):
 
     def generate_avatar_update(self):
         """Generates instructions for the 3D avatar engine."""
+        if not getattr(self, "avatar", None):
+            return {}
         return self.avatar.get_render_commands()
 
     def get_model_status(self):

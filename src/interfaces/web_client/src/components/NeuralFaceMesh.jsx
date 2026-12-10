@@ -49,9 +49,9 @@ const NeuralFaceMesh = React.memo(({ landmarks, color = "#22d3ee", opacity = 0.8
     // Viewport is assumed 0..1 from backend normalizer
     // We scale to 100x100 for SVG simplicity
 
-    // Identify Model
+    // Identify Model (Dlib 68, Kinect v1 Candide-3 87 or 121-vertex mesh)
     const isDlib = meshPoints.length === 68;
-    const isKinect = meshPoints.length === 87;
+    const isKinect = meshPoints.length === 121 || meshPoints.length === 87;
 
     return (
         <svg viewBox="0 0 100 100" className="w-full h-full pointer-events-none absolute inset-0 z-10" style={{ opacity }}>

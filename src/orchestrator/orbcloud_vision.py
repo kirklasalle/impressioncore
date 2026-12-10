@@ -178,6 +178,8 @@ class OrbCloudVision:
         self._frames = {}
         self.active_cam_id: str = "98"  # Default to Kinect
         self.latest_skeleton = None
+        self.latest_raw_depth: np.ndarray | None = None
+        self.latest_kinect_snapshot: dict[str, Any] | None = None
 
         # Landmark Throttling State
         self.landmark_throttle_counter = 0
@@ -300,6 +302,8 @@ class OrbCloudVision:
             self.caps = {}
             self.hardware_metadata = {}
             self._frames = {} # Clear stale frames
+            self.latest_raw_depth = None
+            self.latest_kinect_snapshot = None
 
         # Re-run full discovery with force=True
         self.open(audio_engine=audio_engine)
@@ -579,6 +583,21 @@ class OrbCloudVision:
 
                             # 1. Kinect Multi-Stream Handling
                             if str(idx) == "98" and isinstance(raw_frame, dict):
+                                raw_depth_arr = raw_frame.get("raw_depth")
+                                if raw_depth_arr is not None:
+                                    with self._lock:
+                                        self.latest_raw_depth = raw_depth_arr
+                                snap_pose: dict[str, float] = {
+                                    "pitch": 0.0,
+                                    "yaw": 0.0,
+                                    "roll": 0.0,
+                                    "tx": 0.0,
+                                    "ty": 0.0,
+                                    "tz": 1.0,
+                                }
+                                snap_mesh_3d: list[list[float]] = []
+                                snap_aus: list[float] = []
+                                snap_tracked = False
                                 k_frame = raw_frame.get("color")
                                 if k_frame is None and "ir" in raw_frame:
                                     k_frame = raw_frame["ir"]
@@ -611,32 +630,34 @@ class OrbCloudVision:
 
                                                     mesh_points = []
                                                     if hasattr(cap, 'get_face_mesh'):
-                                                        mesh_points = cap.get_face_mesh()
-                                                        # Normalize points to 0..1 based on 640x480 (standard Kinect color Res)
-                                                        # Kinect SDK returns points in meters. We need to project them.
-                                                        # For now, we pass them as-is or use a simple projection if tx/ty/tz available.
-                                                        # Actually, let's keep them as 3D if frontend can handle, but NeuralFaceMesh wants 0..1.
-                                                        # We'll project to 2D for NeuralFaceMesh.
+                                                        raw_mesh = cap.get_face_mesh(121) if cap.get_face_mesh.__code__.co_argcount >= 2 else cap.get_face_mesh()
+                                                        snap_mesh_3d = [list(pt) for pt in (raw_mesh or [])]
+                                                        # Project 3D Candide points to normalized 2D viewport for NeuralFaceMesh.
                                                         projected_points = []
-                                                        for p in mesh_points:
-                                                            # Simple pinhole projection
-                                                            # x_img = (x / z) * f + cx
-                                                            # y_img = (y / z) * f + cy
-                                                            # F is approx 531 for 640x480
+                                                        for p in snap_mesh_3d:
                                                             pz = p[2] if p[2] != 0 else 1.0
                                                             px = (p[0] / pz * 531.0 + 320.0) / 640.0
                                                             py = (p[1] / pz * 531.0 + 240.0) / 480.0
                                                             projected_points.append([px, py])
                                                         mesh_points = projected_points
 
+                                                    if hasattr(cap, 'get_face_animation_units'):
+                                                        snap_aus = list(cap.get_face_animation_units() or [])
+
+                                                    snap_pose = {
+                                                        "pitch": float(face_result.get('pitch', 0.0)),
+                                                        "yaw": float(face_result.get('yaw', 0.0)),
+                                                        "roll": float(face_result.get('roll', 0.0)),
+                                                        "tx": float(face_result.get('tx', 0.0)),
+                                                        "ty": float(face_result.get('ty', 0.0)),
+                                                        "tz": float(face_result.get('tz', 1.0)),
+                                                    }
+                                                    snap_tracked = True
+
                                                     det_list.append({
                                                         "bbox": (x, y, face_size, face_size),
                                                         "score": 0.99,
-                                                        "pose": {
-                                                            "pitch": face_result['pitch'],
-                                                            "yaw": face_result['yaw'],
-                                                            "roll": face_result['roll']
-                                                        },
+                                                        "pose": snap_pose,
                                                         "landmarks": mesh_points,
                                                         "native_kinect": True
                                                     })
@@ -803,6 +824,29 @@ class OrbCloudVision:
                                                 self.latest_skeleton = skel_json
                                     except Exception as e:
                                         logger.error(f"Skeleton serialization error: {e}")
+
+                                skel_joints_norm: dict[str, list[float]] = {}
+                                raw_joints = (self.latest_skeleton or {}).get("joints", {}) if isinstance(self.latest_skeleton, dict) else {}
+                                for jname, jval in raw_joints.items():
+                                    if isinstance(jval, dict):
+                                        skel_joints_norm[jname] = [float(jval.get("x", 0.0)), float(jval.get("y", 0.0)), float(jval.get("z", 0.0))]
+                                    elif isinstance(jval, (list, tuple)) and len(jval) >= 3:
+                                        skel_joints_norm[jname] = [float(jval[0]), float(jval[1]), float(jval[2])]
+
+                                doa_raw = self.spatial_fusion.get("source_angle", self.spatial_fusion.get("audio_source"))
+                                audio_conf = float(self.spatial_fusion.get("confidence", self.spatial_fusion.get("audio_confidence", 0.0)) or 0.0)
+                                with self._lock:
+                                    self.latest_kinect_snapshot = {
+                                        "timestamp": time.time(),
+                                        "head_pose": snap_pose,
+                                        "face_mesh_3d": snap_mesh_3d,
+                                        "animation_units": snap_aus,
+                                        "raw_depth": raw_depth_arr,
+                                        "skeleton_joints": skel_joints_norm,
+                                        "audio_doa_deg": float(doa_raw) if doa_raw is not None else None,
+                                        "audio_confidence": audio_conf,
+                                        "confidence": 0.92 if snap_tracked else 0.3,
+                                    }
                                 continue
 
                             # 2. Digital PTZ (Crop) for Standard Frames
@@ -1883,6 +1927,11 @@ class OrbCloudVision:
                 log_event("VISION", f"Failed to release ID {cid}: {e}", level="WARNING")
 
         self.caps.clear()
+        with self._lock:
+            self._frames.clear()
+            self.latest_raw_depth = None
+            self.latest_kinect_snapshot = None
+            self.latest_skeleton = None
         log_event("VISION", "OrbCloud Vision resources purged.")
 
     def get_hardware_intelligence(self) -> dict[str, Any]:

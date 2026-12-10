@@ -1,4 +1,5 @@
 import time
+from collections import deque
 from typing import Any
 
 from .system_logger import log_event
@@ -18,7 +19,7 @@ class AvatarEngine:
             "expression": "NEUTRAL",
             "fidelity": 0.95
         }
-        self.history: list[dict[str, Any]] = []
+        self.history: deque[dict[str, Any]] = deque(maxlen=1000)
 
     def set_emotion(self, emotion: str):
         """Updates the avatar's emotional state."""

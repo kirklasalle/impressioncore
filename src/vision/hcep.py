@@ -1,31 +1,27 @@
 """
 HCEP - Human Conversation Eye Points
 ====================================
-Kirk LaSalle's theory on analyzing eye/gaze position and head orientation
-to infer emotional and cognitive states during human-computer interaction.
+Kirk LaSalle's multimodal perception and oculomotor kinematics model for
+analyzing eye/gaze position and head orientation during human-computer,
+avatar, and robotics interaction.
 
-Reference: docs/codebase/HECP/HCEP_using_face_tracking_data.pdf
-- Third-eye (forehead): Spiritual, conscience mind
-- Right eye region: Creativity, emotion
-- Left eye region: Logic, reason
-- Mouth/chin: Personal connection, truth
-- Upper regions: Positivity, happiness, hope
-- Lower regions: Tiredness, negativity, sadness
-- Far upper (looking up-left): Memories, constructing thought
-- Far lower (looking down-right): Shyness, fear, deception
-- Chest/heart: Caring, love, emotion (body tracking)
+Production ecosystem:
+- https://github.com/kirklasalle/HCEP
+- https://github.com/kirklasalle/SkyrimTrueGaze (first production product)
+
+Law 8 Compliance (10 Laws):
+- All inferred cognitive states maintain strict equity and neutrality without
+  pseudoscientific deception classification.
+- Far lower-right gaze maps to neutral internal kinesthetic/reflective focus.
 
 Integration:
-- Triggered when facial recognition succeeds
-- Uses face tracking data (pitch, yaw, roll) from Kinect
-- Maps head pose to inferred cognitive/emotional state
-
-Author: ImpressionCore Team
-Created: January 2026
+- Uses face tracking & gaze data (pitch, yaw, roll) from Kinect / webcam
+- Drives Avatar biological oculomotor kinematics & conversational context
 """
 
 import logging
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum, auto
@@ -49,18 +45,18 @@ class GazeRegion(Enum):
     UPPER_LEFT = auto()       # Up-left - memory recall, constructed thought
     UPPER_RIGHT = auto()      # Up-right - visual imagination
     LOWER_LEFT = auto()       # Down-left - internal dialogue, feelings
-    LOWER_RIGHT = auto()      # Down-right - kinesthetic, shyness, deception
+    LOWER_RIGHT = auto()      # Down-right - internal kinesthetic focus, reflective
 
 
 class CognitiveState(Enum):
-    """Inferred cognitive states from HCEP analysis"""
+    """Inferred cognitive states from HCEP analysis (Law 8 neutral)"""
     ENGAGED = auto()          # Direct attention, focused
     THINKING = auto()         # Processing information
     REMEMBERING = auto()      # Accessing memories
     IMAGINING = auto()        # Creative visualization
     ANALYZING = auto()        # Logical processing
     EMOTIONAL = auto()        # Emotional response
-    DECEPTIVE = auto()        # Potential deception cues
+    REFLECTIVE = auto()       # Internal kinesthetic / reflective focus
     TIRED = auto()            # Fatigue indicators
     POSITIVE = auto()         # Positive affect
     NEGATIVE = auto()         # Negative affect
@@ -109,10 +105,10 @@ class HCEPReading:
 
 @dataclass
 class HCEPSession:
-    """Tracks HCEP readings for a session with one identity"""
+    """Tracks bounded HCEP readings for a session with one identity"""
     identity: str
     start_time: float
-    readings: list[HCEPReading] = field(default_factory=list)
+    readings: deque[HCEPReading] = field(default_factory=lambda: deque(maxlen=1800))
 
     @property
     def duration(self) -> float:
@@ -161,7 +157,7 @@ class HCEPAnalyzer:
         GazeRegion.UPPER_LEFT: CognitiveState.REMEMBERING,  # Memory recall
         GazeRegion.UPPER_RIGHT: CognitiveState.IMAGINING,   # Visual creation
         GazeRegion.LOWER_LEFT: CognitiveState.THINKING,     # Internal dialogue
-        GazeRegion.LOWER_RIGHT: CognitiveState.DECEPTIVE,   # Kinesthetic/avoidance
+        GazeRegion.LOWER_RIGHT: CognitiveState.REFLECTIVE,  # Internal kinesthetic focus
     }
 
     # Gaze region to emotional valence
@@ -174,7 +170,7 @@ class HCEPAnalyzer:
         GazeRegion.UPPER_LEFT: EmotionalValence.NEUTRAL,
         GazeRegion.UPPER_RIGHT: EmotionalValence.POSITIVE,
         GazeRegion.LOWER_LEFT: EmotionalValence.NEUTRAL,
-        GazeRegion.LOWER_RIGHT: EmotionalValence.NEGATIVE,
+        GazeRegion.LOWER_RIGHT: EmotionalValence.NEUTRAL,
     }
 
     def __init__(self):
@@ -298,7 +294,7 @@ class HCEPAnalyzer:
             CognitiveState.IMAGINING: "visualizing, creative thinking",
             CognitiveState.ANALYZING: "logical analysis, reasoning",
             CognitiveState.EMOTIONAL: "emotional response, feeling-based",
-            CognitiveState.DECEPTIVE: "potential discomfort or avoidance",
+            CognitiveState.REFLECTIVE: "internally reflective or kinesthetically focused",
             CognitiveState.TIRED: "fatigue or low energy indicators",
             CognitiveState.POSITIVE: "positive affect, optimistic",
             CognitiveState.NEGATIVE: "negative affect, pessimistic",
@@ -412,7 +408,7 @@ if __name__ == "__main__":
         ("Alice", 15, -20, 0),      # Up-Left - Remembering
         ("Alice", 15, 20, 0),       # Up-Right - Imagining
         ("Alice", -15, -20, 0),     # Down-Left - Thinking
-        ("Alice", -15, 20, 0),      # Down-Right - Deceptive
+        ("Alice", -15, 20, 0),      # Down-Right - Reflective
     ]
 
     print("\nTest Analysis Results:")

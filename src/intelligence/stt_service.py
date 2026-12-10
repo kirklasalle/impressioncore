@@ -28,7 +28,7 @@ class STTService:
         self.logger = logging.getLogger("STTService")
         self.model = None
         self.running = False
-        self.audio_queue = collections.deque()
+        self.audio_queue = collections.deque(maxlen=256)
         self.callback: Callable[[str], None] | None = None
         self.listen_thread = None
         self.process_thread = None
@@ -120,6 +120,7 @@ class STTService:
 
         try:
             with sd.InputStream(samplerate=self.sample_rate,
+                                blocksize=self.block_size,
                                 device=device_index,
                                 channels=1,
                                 callback=self._sd_callback):
@@ -171,6 +172,56 @@ class STTService:
             if len(buffer) > self.sample_rate * 10: # 10 seconds max
                  self._transcribe(buffer)
                  buffer = np.array([], dtype=np.float32)
+
+    def transcribe_pcm16(
+        self,
+        pcm16_bytes: bytes,
+        sample_rate: int = 16000,
+        beam_size: int = 1,
+        language: str | None = "en",
+    ) -> dict:
+        """Synchronously transcribe a PCM16 mono buffer with low-latency greedy/beam decoding."""
+        if not pcm16_bytes:
+            return {"text": "", "latency_ms": 0.0, "language": language or "en"}
+        if not self.model:
+            return {
+                "text": "",
+                "latency_ms": 0.0,
+                "language": language or "en",
+                "error": self.last_error or "Whisper model not loaded",
+            }
+
+        t0 = time.perf_counter()
+        audio_f32 = np.frombuffer(pcm16_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+        if sample_rate != 16000 and sample_rate > 0 and audio_f32.size > 0:
+            ratio = 16000.0 / float(sample_rate)
+            target_len = max(1, int(round(audio_f32.size * ratio)))
+            x_old = np.linspace(0.0, 1.0, num=audio_f32.size, endpoint=True)
+            x_new = np.linspace(0.0, 1.0, num=target_len, endpoint=True)
+            audio_f32 = np.interp(x_new, x_old, audio_f32).astype(np.float32)
+
+        try:
+            segments, info = self.model.transcribe(
+                audio_f32,
+                beam_size=max(1, int(beam_size)),
+                vad_filter=False,
+                language=language,
+            )
+            text = " ".join(segment.text for segment in segments).strip()
+            latency_ms = (time.perf_counter() - t0) * 1000.0
+            return {
+                "text": text,
+                "latency_ms": round(latency_ms, 2),
+                "language": getattr(info, "language", language or "en"),
+            }
+        except Exception as exc:
+            self.logger.error("PCM16 transcription error: %s", exc)
+            return {
+                "text": "",
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "language": language or "en",
+                "error": str(exc),
+            }
 
     def _transcribe(self, audio_data):
         if not self.model:

@@ -20,6 +20,7 @@ Hardware Target: NVIDIA GTX 1050 Ti (4GB VRAM)
 
 import json
 import logging
+import pickle
 import time
 from pathlib import Path
 from typing import Optional, Dict, Any, List
@@ -44,6 +45,7 @@ class B3NativeInference:
         config_path: Optional[str] = None,
         device: Optional[str] = None,
         max_vram_gb: float = 3.5,
+        allow_unsafe_pickle: bool = False,
     ):
         """
         Initialize the B3 native inference engine.
@@ -53,8 +55,10 @@ class B3NativeInference:
             config_path: Path to model config JSON. Defaults to B3 Hope v1 config.
             device: Force device ('cuda', 'cpu'). Auto-detected if None.
             max_vram_gb: VRAM budget for GTX 1050 Ti safety.
+            allow_unsafe_pickle: Allow legacy weights_only=False loading (opt-in only).
         """
         self.max_vram_gb = max_vram_gb
+        self.allow_unsafe_pickle = allow_unsafe_pickle
         self.model = None
         self.config = None
         self.tokenizer = None
@@ -89,10 +93,14 @@ class B3NativeInference:
             self._device = torch.device("cpu")
             logger.info("CUDA not available, using CPU")
 
-    def load(self) -> bool:
+    def load(self, allow_unsafe_pickle: Optional[bool] = None) -> bool:
         """Load model and tokenizer. Returns True on success."""
         if self._loaded:
             return True
+
+        effective_allow_unsafe = (
+            self.allow_unsafe_pickle if allow_unsafe_pickle is None else allow_unsafe_pickle
+        )
 
         # Load config
         if not self.config_path.exists():
@@ -123,11 +131,20 @@ class B3NativeInference:
             return False
 
         logger.info(f"Loading checkpoint: {self.checkpoint_path}")
-        checkpoint = torch.load(
-            self.checkpoint_path,
-            map_location=self._device,
-            weights_only=False,
-        )
+        try:
+            checkpoint = torch.load(
+                self.checkpoint_path,
+                map_location=self._device,
+                weights_only=not effective_allow_unsafe,
+            )
+        except (pickle.UnpicklingError, RuntimeError) as exc:
+            logger.error(
+                "Blocked untrusted legacy pickle checkpoint %s under weights_only=True (%s). "
+                "Re-export weights to .safetensors before loading.",
+                self.checkpoint_path,
+                exc,
+            )
+            return False
 
         # Handle different checkpoint formats
         if isinstance(checkpoint, dict):

@@ -1,16 +1,49 @@
-import os
-import json
-import time
 import asyncio
-from fastapi import APIRouter, HTTPException, Request, File, UploadFile
-from pydantic import BaseModel
+from datetime import datetime
+import json
+import os
+import time
+from fastapi import APIRouter, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
 from src.interfaces import api_state
 from src.orchestrator.system_logger import log_event
 from src.orchestrator.session_manager import session_manager
-from datetime import datetime
 
 router = APIRouter()
+
+MAX_AUDIO_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MiB hard ceiling
+_ALLOWED_AUDIO_PREFIXES = (
+    b"\x1a\x45\xdf\xa3",  # WebM / Matroska
+    b"RIFF",              # WAV / RIFF
+    b"OggS",              # OGG
+    b"fLaC",              # FLAC
+    b"ID3",               # MP3 ID3 tag
+    b"\xff\xfb",          # MP3 frame sync
+    b"\xff\xf3",          # MP3 frame sync
+    b"\xff\xf2",          # MP3 frame sync
+)
+
+
+async def _read_validated_audio_upload(file: UploadFile) -> bytes:
+    """Stream-read an uploaded audio file with a strict 10 MiB cap and container header check."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_AUDIO_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="Audio upload exceeds 10 MiB limit")
+        chunks.append(chunk)
+
+    content = b"".join(chunks)
+    if not content:
+        raise HTTPException(status_code=400, detail="Audio upload is empty")
+    if not any(content.startswith(prefix) for prefix in _ALLOWED_AUDIO_PREFIXES):
+        raise HTTPException(status_code=400, detail="Unsupported audio container format")
+    return content
 
 class SpeakRequest(BaseModel):
     text: str
@@ -42,15 +75,15 @@ async def get_audio_devices():
 @router.post("/v1/audio/upload")
 async def upload_stt_audio(file: UploadFile = File(...)):
     """Upload STT audio recording for persistent storage."""
+    content = await _read_validated_audio_upload(file)
     voice_rec_dir = str(api_state._WEB_CLIENT_PUBLIC / "voice_recordings")
     os.makedirs(voice_rec_dir, exist_ok=True)
-    
+
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     filename = f"stt_{timestamp}.webm"
     filepath = os.path.join(voice_rec_dir, filename)
 
     with open(filepath, "wb") as f:
-        content = await file.read()
         f.write(content)
 
     log_event("AUDIO", f"STT Recording saved: {filename}")
@@ -59,6 +92,7 @@ async def upload_stt_audio(file: UploadFile = File(...)):
 @router.post("/v1/audio/upload_file")
 async def upload_stt_audio_file(file: UploadFile = File(...)):
     """Upload STT audio recording for persistent storage."""
+    content = await _read_validated_audio_upload(file)
     voice_rec_dir = str(api_state._WEB_CLIENT_PUBLIC / "voice_recordings")
     os.makedirs(voice_rec_dir, exist_ok=True)
 
@@ -67,7 +101,6 @@ async def upload_stt_audio_file(file: UploadFile = File(...)):
     filepath = os.path.join(voice_rec_dir, filename)
 
     with open(filepath, "wb") as f:
-        content = await file.read()
         f.write(content)
 
     log_event("AUDIO", f"STT Recording saved: {filename}")
@@ -263,3 +296,80 @@ async def toggle_listening(req: ListenRequest):
     except Exception as e:
         log_event("AUDIO", f"Failed to toggle listening: {e}", level="ERROR")
         raise HTTPException(status_code=500, detail=str(e)) from e
+
+
+@router.get("/v1/audio/duplex/status")
+async def get_duplex_status():
+    """Return Full-Duplex voice transport, VAD, STT, and TTS readiness."""
+    from src.intelligence.tts_service import TTSService
+    from src.intelligence.vad_engine import SileroVADBackend
+    from src.orchestrator.full_duplex_pipeline import is_aiortc_available
+
+    vad_backend = SileroVADBackend()
+    tts = api_state.tts_service or TTSService()
+    stt = api_state.stt_service
+    return {
+        "status": "READY",
+        "vad_backend": vad_backend.backend_name,
+        "tts_backend": tts.active_backend_name() if hasattr(tts, "active_backend_name") else "unknown",
+        "stt_loaded": bool(getattr(stt, "model_loaded", False)) if stt else False,
+        "aiortc_available": is_aiortc_available(),
+        "transport": "websocket_pcm16_aec",
+        "active_sessions": int(getattr(api_state, "duplex_active_sessions", 0)),
+    }
+
+
+@router.websocket("/v1/audio/duplex")
+async def duplex_audio_websocket(websocket: WebSocket):
+    """Bidirectional full-duplex voice stream (PCM16 binary frames + JSON control/visemes)."""
+    from src.interfaces.routes.avatar import get_living_avatar_controller
+    from src.orchestrator.full_duplex_pipeline import FullDuplexSession
+
+    await websocket.accept()
+    api_state.duplex_active_sessions = getattr(api_state, "duplex_active_sessions", 0) + 1
+    send_lock = asyncio.Lock()
+
+    async def _send_event(event: dict) -> None:
+        async with send_lock:
+            await websocket.send_json(api_state.sanitize_numpy(event))
+
+    session = FullDuplexSession(
+        _send_event,
+        stt_service=api_state.stt_service,
+        tts_service=api_state.tts_service,
+        avatar_controller=get_living_avatar_controller(),
+    )
+
+    try:
+        await _send_event(
+            {
+                "type": "session_ready",
+                "vad_backend": session.vad.vad.backend_name,
+                "tts_backend": session.tts_service.active_backend_name(),
+                "sample_rate": 16000,
+                "frame_samples": 512,
+            }
+        )
+        while True:
+            message = await websocket.receive()
+            if message.get("type") == "websocket.disconnect":
+                break
+            if message.get("bytes") is not None:
+                await session.handle_pcm16_frame(message["bytes"])
+            elif message.get("text") is not None:
+                try:
+                    payload = json.loads(message["text"])
+                except json.JSONDecodeError:
+                    await _send_event({"type": "error", "detail": "Invalid JSON control payload"})
+                    continue
+                if isinstance(payload, dict):
+                    await session.handle_control_message(payload)
+                else:
+                    await _send_event({"type": "error", "detail": "Control payload must be a JSON object"})
+    except WebSocketDisconnect:
+        pass
+    except Exception as exc:
+        log_event("AUDIO", f"Duplex WebSocket error: {exc}", level="WARNING")
+    finally:
+        await session.close()
+        api_state.duplex_active_sessions = max(0, getattr(api_state, "duplex_active_sessions", 1) - 1)

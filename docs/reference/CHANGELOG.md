@@ -12,6 +12,62 @@
 
 # Changelog
 
+
+## [1.0.6] - 2026-12-09
+
+### End-to-End Frontend, Live Sensor/Viseme Bridge & Sovereign Virtual ID Studio (Phase 5)
+
+- **Non-Contending Live Vision Sensor Bridge (`orbcloud_vision.py`, `sensor_provider.py`, `triad_api.py`, `routes/avatar.py`, `routes/identity.py`):** Cached latest Kinect Candide-3 121-vertex mesh, 6 Animation Units, normalized 20-joint skeleton, head pose, `raw_depth`, and spatial DOA under `OrbCloudVision._lock`; implemented `VisionLayerSensorProvider` reading strictly from buffered frames while operator capture is active (`_is_running=True`, never opening hardware unprompted); attached to `LivingAvatarController` on boot and added `use_live_sensor=True` support on `/v1/identity/enroll` and `/v1/identity/verify` preserving Kinect 3D depth anti-spoofing veto.
+- **Server-Side Viseme & Barge-In Mirror (`full_duplex_pipeline.py`, `routes/audio.py`):** Wired `FullDuplexSession` in `/v1/audio/duplex` to drive `LivingAvatarController.ingest_viseme()` across TTS playback timelines and immediately halt via `set_speaking(False)` on `interrupt()` / `close()`.
+- **Full Frontend Integration (`App.jsx`, `LivingAvatarCanvas.jsx`, `DuplexVoiceBar.jsx`, `VirtualIdVoiceModal.jsx`, `fullDuplexAudioClient.js`, `livingAvatarClient.js`):** Added zero-gain mic capture routing (eliminating loopback), bounded WebSocket reconnect, default `LivingAvatarCanvas` panel with Mode A/B toggle and viseme pulse, full-duplex AEC voice bar with instant **Barge-In** and TTFT HUD streaming into chat messages, and **Official Virtual ID & Sovereign Voice Studio** modal (`/v1/identity/*` + `/v1/voice/*`).
+- **Verification & Architecture Record:** Added Section 12 in `docs/architecture/FULL_DUPLEX_LIVING_AVATAR_RD_2026.md` and `src/tests/core/test_phase5_end_to_end_integration.py` (**33 passed** across Phase 0–5 suites, **630 passed** in `src/tests/core/`, **20 passed** in `test_b3_native_inference.py` + `test_turboquant_kv_cache.py`, **1 pass** in `runtime-proxy.test.mjs`, **0** ruff/ESLint errors, clean `vite v5.4.21` build across **1417 modules**).
+
+
+## [1.0.5] - 2026-12-09
+
+### Neural R&D: B3 Repairs, Physical Bit-Packed TurboQuant, 4x4 Residual mHC & GCP Spot LoRA (Phase 4)
+
+- **True $4\times 4$ Residual mHC (`NOV-01`):** Extended `SinkhornKnopp` with exponential barrier stabilization (`use_exp=True`, float32 internal math) and implemented `ManifoldHyperConnection` (`H_pre`, `H_post`, doubly-stochastic `H_res`, RMS dynamic gating, expand/collapse) in `src/models/layers/mhc.py`, wired opt-in into `ImpressionCoreB3Model` via `B3Config.mhc_num_streams` (`1` preserves legacy checkpoints).
+- **Physical Sub-Byte Bit-Packing (`NOV-02`):** Implemented vectorized `pack_bits()`/`unpack_bits()` (`1..8` bits per element, exact `uint8` storage for PolarQuant codes + 1-bit QJL signs + `float16` block scales/offsets) and `CompressedTensor.actual_bytes()` in `src/core/quantization/turboquant.py`, delivering real `>3.0x` allocated byte reduction vs FP16 while maintaining `>0.85` cosine similarity.
+- **Native B3 Repairs (`CRIT-02`, `CRIT-03`, `CRIT-04`):** Fixed `DynamicPositionEmbedding` incremental `position_offset` RoPE slicing + device/dtype cache rebuild, replaced `AssemblyOfExperts` zero-grad `expert_usage` variance with differentiable Switch-Transformer router auxiliary load-balancing loss, and fixed batched EOS termination, `temperature <= 0.0` greedy decoding, deterministic seeding, and KV-cache clear in `ImpressionCoreB3Model.generate()`.
+- **GCP Spot LoRA Adapter Pipeline & Local GGUF Registry:** Added `src/intelligence/lora_adapter_pipeline.py` (`AvatarLoRADatasetBuilder` enforcing `SAFE_LLM_NEXUS_COMMANDS` & Law 8 neutrality, `build_gcp_lora_training_plan()`, `LocalGGUFAdapterRegistry` GTX 1050 Ti VRAM guard) and `scripts/gcp_train_avatar_lora.py` CLI (`--dry-run` verified).
+- **Verification & Architecture Record:** Added Section 11 to `docs/architecture/FULL_DUPLEX_LIVING_AVATAR_RD_2026.md` and `src/tests/core/test_phase4_neural_rd_and_lora.py` (**627 passed** in `src/tests/core/`, **30 passed** across Phase 0–4 suites, **20 passed** across `test_b3_native_inference.py` + `test_turboquant_kv_cache.py`, **0** ruff errors, clean `vite v5.4.21` build).
+
+
+## [1.0.4] - 2026-12-09
+
+### Sovereign Official Virtual ID Vault & GCP → Local Piper VITS Voice Cloning (Phase 3)
+
+- **Hard 3D Depth Anti-Spoofing Veto & Multimodal Encoders:** Upgraded `src/orchestrator/liveness_detector.py` with proportional bbox-to-depth rescaling, Kinect `D13P3` decoding, least-squares 2D plane-residual curvature checks (`residual_rms_mm < 5.0` hard veto blocking both flat photos and tilted flat monitors), and `ActiveChallengeManager` single-use webcam challenges. Added `src/vision/biometric_encoders.py` providing **512-D** `FaceBiometricEncoder` (InsightFace ONNX / local fallback) and **192-D** `VoiceprintEncoder` (WeSpeaker ONNX / `C1..C32` MFCC stats).
+- **Windows DPAPI + AES-256-GCM + Ed25519 W3C `did:key` Vault:** Added `src/core/security/identity/virtual_id_vault.py` sealing vault master keys via Win32 `CryptProtectData`/`CryptUnprotectData` (`WindowsDPAPISealer`), encrypting biometric templates & Ed25519 seeds via AES-256-GCM inside SQLite with DID-bound AAD, issuing verifiable `impressioncore.virtual_id.v1` manifests, supporting provenance hash re-signing, and enforcing Law 6 right-to-erasure (`revoke_identity()`).
+- **GCP → Local Zero-VRAM Piper VITS Voice Cloning Pipeline:** Added `src/intelligence/voice_cloning_pipeline.py` (`VoiceDatasetCurator` with DOA gating and 22.05 kHz LJSpeech export, `build_gcp_piper_training_plan()`, `SovereignVoiceRegistry`) and `scripts/gcp_train_piper_voice.py` CLI (`--dry-run` verified).
+- **Identity & Voice REST API & Protections:** Added `/v1/identity/*` and `/v1/voice/*` routes in `src/interfaces/routes/identity.py` (mounted in `triad_api.py`), declared vault/voice fields in `api_state.py`, and ignored `static/voices/`, `static/virtual_id_vault/`, and `data/voice_datasets/` in `.gitignore`.
+- **Verification & Architecture Record:** Added Section 10 to `docs/architecture/FULL_DUPLEX_LIVING_AVATAR_RD_2026.md` and `src/tests/core/test_phase3_virtual_id_and_voice_cloning.py` (**623 passed** in `src/tests/core/`, **26 passed** across Phase 0–3 suites, **0** ruff errors, clean `vite v5.4.21` build).
+
+
+## [1.0.3] - 2026-12-09
+
+### Native Kinect Bridge v2.0, Spatial Audio DOA, TrueGaze & Dual-Mode Living Avatar (Phase 2)
+
+- **Native Kinect Bridge v2.0 Compiled Live (`src/dev_tools/tools/kinect_bridge_enhanced.cpp` -> `bin/kinect_bridge_enhanced.dll`):** Added `std::mutex` COM locking, full Candide-3 121-vertex `GetFaceMesh()` combining both 11 Shape Units (`GetShapeUnits`) and 6 Animation Units (`GetAUCoefficients`), new exports `GetFaceAnimationUnits()`, `GetFaceShapeUnits()`, `GetFullSkeleton()` (20 joints), `SetBeamAngle()`, and live `INuiAudioBeam` + DMO AEC property configuration (`GetBeamAngle`, `GetSoundSourceAngle`). Updated `build_kinect_bridge.bat --no-pause` and Python ctypes bindings in `src/orchestrator/kinect_connector.py`.
+- **Unified Sensor Provider & 4-Mic Spatial DOA:** Added `src/vision/sensor_provider.py` (`ARKIT_52_BLENDSHAPES`, `kinect_au_to_arkit_52()`, `KinectV1SensorProvider` depth liveness, `GenericCameraSensorProvider` OpenCV webcam fallback, `SimulatedSensorProvider`, `SensorProviderManager`) and `src/intelligence/spatial_audio.py` (4-mic Kinect FFT GCC-PHAT SRP azimuth estimation + `fuse_audio_visual_target()`).
+- **`TrueGaze` & Dual-Mode Living Avatar Controller:** Implemented biological VOR, main-sequence ballistic saccades, micro-saccadic drift, blinks, and Law 8 cognitive modulation in `src/vision/true_gaze.py`; extended `KinectFusionAdapter.capture_3d_head_mesh()` (`.json` + `.obj` + SHA-256) in `src/orchestrator/kinect_fusion_adapter.py`; built `LivingAvatarController` (`src/orchestrator/living_avatar_controller.py`) with strict `<3.0 GiB` GTX 1050 Ti VRAM guard and ROS2 telemetry `impressioncore.robotics.hcep.v1`.
+- **Avatar API, Proxy & Browser Dual-Mode Canvas:** Added `GET /v1/avatar/state`, `POST /v1/avatar/mode`, `POST /v1/avatar/fusion/capture`, `GET /v1/avatar/robotics/telemetry`, `WS /v1/avatar/stream`, and `/avatar_meshes` mount in `src/interfaces/routes/avatar.py` + `triad_api.py` + `runtime-proxy.mjs`; updated `NeuralFaceMesh.jsx` (121-pt support) and added `LivingAvatarCanvas.jsx` + `livingAvatarClient.js`.
+- **Verification & Architecture Record:** Updated `docs/architecture/FULL_DUPLEX_LIVING_AVATAR_RD_2026.md` (Section 9) and added `src/tests/core/test_phase2_kinect_and_living_avatar.py` (**618 passed** in `src/tests/core/`, **21 passed** across Phase 0+1+2 suites including compiled x64 DLL ABI checks, **0** ruff/ESLint errors, clean `vite v5.4.21` build).
+
+
+## [1.0.2] - 2026-12-09
+
+### Security, Law 8 & Full-Duplex Avatar Foundation (Phase 0 + Phase 1)
+
+- **Biometric History Purge & Media Containment (`SEC-02`):** Purged 45 JPEG captures and 22 `.webm` voice recordings from local `main`, `v1.0.0`, and `v1.0.1` git history via `git filter-branch` + `git gc --prune=now --aggressive`; updated `.gitignore`; moved `/audio` static mounts and TTS outputs out of `logs/` to `static/audio_cache/`; gated Triad snapshot persistence behind `IMPRESSIONCORE_PERSIST_CAPTURES=1`; added streaming 10 MiB / container-header validation to `/v1/audio/upload` and `/v1/audio/upload_file`.
+- **Sandbox, Auth, Safe Deserialization & Dependency Hardening (`SEC-01`, `SEC-03`..`SEC-06`, `CRIT-05`):** Confined `NexusInterpreter._get_safe_path()` (`is_relative_to`), defaulted `allow_file_ops=False`, and enforced `SAFE_LLM_NEXUS_COMMANDS` in `unified_triad.py`; closed auth gaps in `agent0core/api.py`, `src/interfaces/web/server.py`, and `hcep_avatar_server.py`; constrained `LlamaCppSupervisor` GGUF paths; replaced `pickle` face stores with `.json`; enforced `weights_only=True` in `B3NativeInference`; fixed `int16` RMS overflow and removed silent `recognize_google()` exfiltration in `orbcloud_audio.py`; extracted `_resolve_trust_remote_code()`; raised `src/interfaces/web_client/package.json` floors to `axios ^1.13.2` and `vite ^5.4.21`.
+- **Law 8 Compliance & Triad Fixes (`NOV-03`, `ARCH-01`, `ARCH-04`):** Removed `CognitiveState.DECEPTIVE` in `src/vision/hcep.py` (neutral `REFLECTIVE`/`NEUTRAL`), preserved `current_hcep_prompt` on visual turns and unified `GENERATE-IMAGE` execution in `unified_triad.py`, and bounded session/audio buffers (`HCEPSession.readings`, `AvatarEngine.history`, `STTService.audio_queue`).
+- **Real Async JSON-RPC 2.0 MCP Client (`ARCH-02`):** Upgraded `agent0core/core/tools/mcp_bridge.py` with `MCPStdioSession` (`initialize`, `notifications/initialized`, `tools/list`, `tools/call`, bounded stderr capture, `.mcp/` path confinement) and aligned `.mcp/mcp-settings.json` canonical server keys (`goliath`, `ids`, `eds`, `ipa`, `vrgc`, `dpa`, `web-search`, `loc`).
+- **Phase 1 Full-Duplex Voice Pipeline:** Added `src/intelligence/streaming_text.py` (`ThinkingTagFilter`, `SentenceChunker`), SSE/NDJSON `generate_stream()` (`cache_prompt`, `think: False`, cancellation) and Pascal `sm_61` `q8_0` KV-cache flags in `agent0core/core/llm_backend.py` & `llama_cpp_supervisor.py`, stateful CPU `SileroVADBackend` (`silero_vad_v6.onnx`) + `StreamingVADDetector` in `src/intelligence/vad_engine.py`, `STTService.transcribe_pcm16()`, pluggable Piper/Kokoro/`pyttsx3`/PCM `TTSService.synthesize_chunk()` + `estimate_viseme_timeline()`, `FullDuplexSession` (`src/orchestrator/full_duplex_pipeline.py`), `/v1/audio/duplex` + `/v1/audio/duplex/status` routes (`src/interfaces/routes/audio.py`), and browser `FullDuplexAudioClient` (`src/interfaces/web_client/src/services/fullDuplexAudioClient.js`).
+- **Architecture & Tests:** Authored `docs/architecture/FULL_DUPLEX_LIVING_AVATAR_RD_2026.md` and added `src/tests/core/test_phase0_avatar_security.py` + `src/tests/core/test_phase1_full_duplex_and_mcp.py` (**612 passed** in `src/tests/core/`, **5 passed** in `test_b3_native_inference.py`, **1 pass** in `runtime-proxy.test.mjs`, clean Vite v5.4.21 build).
+
+
 ## [1.0.1] - 2026-11-16
 
 ### Security & Immediate Blockers Fixed
@@ -54,6 +110,7 @@
 ## [Unreleased] - 2026-08-26
 
 ### Added & Governance
+
 - **10 Laws Authoritative Alignment:** Unified and standardized Kirk LaSalle's 10 Permanent Active Directives across all core governance, covenant, and architecture files (`COPILOT_SACRED_COVENANT.md`, `COPILOT_PRIME_DIRECTIVE.md`, `Permanent_Active_Directives.txt`, `src/interfaces/api_state.py`, `docs/developer/ARCHITECTURE.md`, `docs/reference/Permanent_Active_Directives.md`).
 - **Canonical Model Offering Presets:** Added full architecture and training definitions for `b1_39m` (B1 Hope 39M), `b2_50m` (B2 Insight 50M), `b3_504m` (B3 Apex 504M), and `b3_3b` (B3 Ultra 3B MoE) in `src/core/config/presets.py` and frontend `src/interfaces/builder_client/src/lib/constants.js`.
 - **Model Definition Auto-Population:** Enhanced React Builder client (`ModelDefinitionPage.jsx`) to auto-populate all architectural and training defaults dynamically when any preset profile is chosen.
@@ -65,6 +122,7 @@
 - **Automated Builder Verification Suite:** Authored `src/dev_tools/exercise_builder_site.py` for automated end-to-end exercising of all 9 builder site functions and real model build verification.
 
 ### Fixed & Security
+
 - Fixed sparse attention temporary module import in `src/core/attention/attention_manager.py`.
 - Enforced API key middleware authentication on `/v1/system/status` in `src/interfaces/triad_api.py`.
 - Updated Fourth Law enforcement phrasing across API state and reference directives.

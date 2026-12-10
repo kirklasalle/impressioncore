@@ -9,11 +9,36 @@ Supports: UnifiedBrainTriad, Ollama, OpenAI, and more.
 """
 
 import asyncio
+import json
 import logging
 from abc import ABC, abstractmethod
+from collections.abc import AsyncIterator
 from typing import Any
 
+from src.intelligence.streaming_text import ThinkingTagFilter
+
 logger = logging.getLogger("agent0core.llm_backend")
+
+
+def _build_chat_messages(
+    prompt: str,
+    system_prompt: str = "",
+    history: list[dict[str, str]] | None = None,
+) -> list[dict[str, str]]:
+    """Build invariant-prefix OpenAI/Ollama chat messages preserving KV prefix cache."""
+    messages: list[dict[str, str]] = []
+    if system_prompt:
+        messages.append({"role": "system", "content": system_prompt})
+    if history:
+        for msg in history[-10:]:
+            messages.append(
+                {
+                    "role": msg.get("role", "user"),
+                    "content": msg.get("content", ""),
+                }
+            )
+    messages.append({"role": "user", "content": prompt})
+    return messages
 
 
 class LLMBackend(ABC):
@@ -50,6 +75,29 @@ class LLMBackend(ABC):
     def get_info(self) -> dict[str, Any]:
         """Get information about this backend."""
         pass
+
+    async def generate_stream(
+        self,
+        prompt: str,
+        system_prompt: str = "",
+        history: list[dict[str, str]] | None = None,
+        *,
+        cancel_event: asyncio.Event | None = None,
+        temperature: float = 0.7,
+        max_tokens: int = 512,
+        no_think: bool = True,
+    ) -> AsyncIterator[str]:
+        """Stream token deltas incrementally; defaults to single-chunk fallback."""
+        if cancel_event is not None and cancel_event.is_set():
+            return
+        text = await self.generate(prompt, system_prompt=system_prompt, history=history)
+        if cancel_event is not None and cancel_event.is_set():
+            return
+        if no_think and text:
+            filt = ThinkingTagFilter(strip_thinking=True)
+            text = filt.feed(text) + filt.flush()
+        if text:
+            yield text
 
 
 class TriadBackend(LLMBackend):
@@ -106,10 +154,10 @@ class TriadBackend(LLMBackend):
                     for msg in history[-10:]  # Last 10 messages
                 ]
 
-            # Prepend system prompt to user message if provided
+            # Prepend full system prompt to user message if provided
             full_prompt = prompt
             if system_prompt:
-                full_prompt = f"[System: {system_prompt[:200]}...]\n\n{prompt}"
+                full_prompt = f"[System: {system_prompt}]\n\n{prompt}"
 
             # Call Triad's generate method (runs in thread pool for async)
             loop = asyncio.get_event_loop()
@@ -201,7 +249,7 @@ class B3NativeBackend(LLMBackend):
         try:
             full_prompt = prompt
             if system_prompt:
-                full_prompt = f"[System: {system_prompt[:200]}...]\n\n{prompt}"
+                full_prompt = f"[System: {system_prompt}]\n\n{prompt}"
 
             # B3NativeLLMProvider.generate() is synchronous (blocking model
             # forward passes) — run it in a thread pool to stay async-friendly.
@@ -265,19 +313,7 @@ class OllamaBackend(LLMBackend):
         try:
             import aiohttp
 
-            # Build messages array
-            messages = []
-            if system_prompt:
-                messages.append({"role": "system", "content": system_prompt})
-
-            if history:
-                for msg in history[-10:]:
-                    messages.append({
-                        "role": msg.get("role", "user"),
-                        "content": msg.get("content", "")
-                    })
-
-            messages.append({"role": "user", "content": prompt})
+            messages = _build_chat_messages(prompt, system_prompt, history)
 
             async with aiohttp.ClientSession() as session:
                 async with session.post(
@@ -296,6 +332,65 @@ class OllamaBackend(LLMBackend):
         except Exception as e:
             logger.error(f"OllamaBackend error: {e}")
             return f"Error: {e}"
+
+    async def generate_stream(
+        self,
+        prompt: str,
+        system_prompt: str = "",
+        history: list[dict[str, str]] | None = None,
+        *,
+        cancel_event: asyncio.Event | None = None,
+        temperature: float = 0.7,
+        max_tokens: int = 512,
+        no_think: bool = True,
+    ) -> AsyncIterator[str]:
+        """Stream NDJSON token deltas from Ollama /api/chat."""
+        import aiohttp
+
+        messages = _build_chat_messages(prompt, system_prompt, history)
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "stream": True,
+            "keep_alive": "15m",
+            "options": {"temperature": temperature, "num_predict": max_tokens},
+        }
+        if no_think:
+            payload["think"] = False
+
+        filt = ThinkingTagFilter(strip_thinking=no_think)
+        async with aiohttp.ClientSession() as session:
+            async with session.post(
+                f"{self.base_url}/api/chat",
+                json=payload,
+                timeout=aiohttp.ClientTimeout(total=60, sock_read=30),
+            ) as resp:
+                if resp.status != 200:
+                    err_text = await resp.text()
+                    raise RuntimeError(f"Ollama stream error {resp.status}: {err_text[:200]}")
+
+                async for raw_line in resp.content:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    try:
+                        chunk = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    delta = (chunk.get("message") or {}).get("content", "")
+                    if delta:
+                        clean = filt.feed(delta)
+                        if clean:
+                            yield clean
+                    if chunk.get("done"):
+                        break
+
+        if not (cancel_event is not None and cancel_event.is_set()):
+            tail = filt.flush()
+            if tail:
+                yield tail
 
     def is_available(self) -> bool:
         """Check if Ollama server is running."""
@@ -425,20 +520,7 @@ class LlamaCppBackend(LLMBackend):
         try:
             import aiohttp
 
-            # Build messages
-            messages = []
-            if system_prompt:
-                messages.append({"role": "system", "content": system_prompt})
-
-            if history:
-                for msg in history[-10:]:
-                    messages.append({
-                        "role": msg.get("role", "user"),
-                        "content": msg.get("content", "")
-                    })
-
-            messages.append({"role": "user", "content": prompt})
-
+            messages = _build_chat_messages(prompt, system_prompt, history)
             url = f"{self.base_url}:{self.port}/v1/chat/completions"
 
             async with aiohttp.ClientSession() as session:
@@ -463,6 +545,68 @@ class LlamaCppBackend(LLMBackend):
         except Exception as e:
             logger.error(f"LlamaCppBackend error: {e}")
             return f"Error connecting to llama-server on port {self.port}: {e}"
+
+    async def generate_stream(
+        self,
+        prompt: str,
+        system_prompt: str = "",
+        history: list[dict[str, str]] | None = None,
+        *,
+        cancel_event: asyncio.Event | None = None,
+        temperature: float = 0.7,
+        max_tokens: int = 512,
+        no_think: bool = True,
+    ) -> AsyncIterator[str]:
+        """Stream SSE token deltas from llama-server /v1/chat/completions."""
+        import aiohttp
+
+        messages = _build_chat_messages(prompt, system_prompt, history)
+        url = f"{self.base_url}:{self.port}/v1/chat/completions"
+        payload = {
+            "messages": messages,
+            "stream": True,
+            "cache_prompt": True,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        filt = ThinkingTagFilter(strip_thinking=no_think)
+
+        async with aiohttp.ClientSession() as session:
+            async with session.post(
+                url,
+                json=payload,
+                timeout=aiohttp.ClientTimeout(total=90, sock_read=30),
+            ) as resp:
+                if resp.status != 200:
+                    err_text = await resp.text()
+                    raise RuntimeError(f"llama-server stream error {resp.status}: {err_text[:200]}")
+
+                async for raw_line in resp.content:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = (choices[0].get("delta") or {}).get("content", "")
+                    if delta:
+                        clean = filt.feed(delta)
+                        if clean:
+                            yield clean
+
+        if not (cancel_event is not None and cancel_event.is_set()):
+            tail = filt.flush()
+            if tail:
+                yield tail
 
     def is_available(self) -> bool:
         # Check if port is listening
