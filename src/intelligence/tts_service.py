@@ -97,10 +97,28 @@ class TTSService:
 
     def __init__(self) -> None:
         self.logger = logging.getLogger("TTSService")
-        self.output_dir = str(Path(__file__).resolve().parents[2] / "static" / "audio_cache")
+        project_root = Path(__file__).resolve().parents[2]
+        self.output_dir = str(project_root / "static" / "audio_cache")
         os.makedirs(self.output_dir, exist_ok=True)
         self.piper_model = os.environ.get("IMPRESSIONCORE_PIPER_MODEL", "").strip()
+        if not self.piper_model:
+            voices_dir = project_root / "static" / "voices"
+            if voices_dir.exists():
+                for candidate in sorted(voices_dir.glob("*.onnx")):
+                    if (candidate.with_suffix(".onnx.json")).exists():
+                        self.piper_model = str(candidate)
+                        break
+
         self.piper_bin = os.environ.get("IMPRESSIONCORE_PIPER_BIN", "").strip() or shutil.which("piper")
+        if not self.piper_bin:
+            for candidate_bin in (
+                project_root / "bin" / "piper" / "piper.exe",
+                project_root / "bin" / "piper" / "piper" / "piper.exe",
+            ):
+                if candidate_bin.exists():
+                    self.piper_bin = str(candidate_bin)
+                    break
+
         self.kokoro_model = os.environ.get("IMPRESSIONCORE_KOKORO_MODEL", "").strip()
         self.kokoro_voices = os.environ.get("IMPRESSIONCORE_KOKORO_VOICES", "").strip()
         self._kokoro_engine = None
@@ -127,8 +145,7 @@ class TTSService:
             proc = subprocess.run(
                 [self.piper_bin, "--model", self.piper_model, "--output_file", tmp_path],
                 input=text.encode("utf-8"),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                capture_output=True,
                 timeout=20,
                 shell=False,
                 check=False,
@@ -147,8 +164,8 @@ class TTSService:
         if not (self.kokoro_model and self.kokoro_voices and os.path.exists(self.kokoro_model) and os.path.exists(self.kokoro_voices)):
             return None
         try:
-            from kokoro_onnx import Kokoro
             import numpy as np
+            from kokoro_onnx import Kokoro
 
             if self._kokoro_engine is None:
                 self._kokoro_engine = Kokoro(self.kokoro_model, self.kokoro_voices)

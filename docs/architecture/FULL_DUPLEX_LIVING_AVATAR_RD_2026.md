@@ -264,3 +264,21 @@ Compiled live via VS2022 `cl.exe` x64 (`build_kinect_bridge.bat --no-pause`) lin
 - `pytest -v` (`test_phase0`..`test_phase5`, 6 suites): **33 passed** (0 failed, 27.65s).
 - `pytest -q src/tests/test_b3_native_inference.py src/tests/inference/test_turboquant_kv_cache.py`: **20 passed** (0 failed, 10.83s).
 - `pytest -q -m "not slow and not integration" src/tests/core/`: **630 passed** (0 failed, 66.06s).
+
+### 12.4 Live Workstation Provisioning & Hardware Benchmark Record (2026-12-10)
+Provisioned gitignored local runtime binaries & weights on Kirk's workstation (`Windows 10 Pro` · `i5-4460` · `32 GB DDR3-1560` · `GTX 1050 Ti 4096 MiB` driver `582.78`), added zero-config auto-discovery across [`tts_service.py`](../../src/intelligence/tts_service.py), [`llama_cpp_supervisor.py`](../../agent0core/core/llama_cpp_supervisor.py), [`llm_backend.py`](../../agent0core/core/llm_backend.py), and [`full_duplex_pipeline.py`](../../src/orchestrator/full_duplex_pipeline.py), and measured end-to-end live hardware execution via [`scripts/verify_workstation_live.py`](../../scripts/verify_workstation_live.py):
+
+1. **GPU & Display Profile:**
+   - `NVIDIA GeForce GTX 1050 Ti` (`4,096 MiB` total, `3,594–3,616 MiB` free idle, `igpu_active: false` — primary `1920x1200` display still driven by dGPU until optional Lenovo BIOS *IGPU Multi-Monitor* switch frees another `+450–650 MiB` VRAM).
+2. **CUDA `llama-server b13146` + `Qwen3-1.7B-Q4_K_M.gguf` (1.11 GB):**
+   - `llama-server.exe --list-devices`: `CUDA0: NVIDIA GeForce GTX 1050 Ti (4095 MiB, 3357 MiB free)` (Pascal `sm_61` supported natively in `llama-b13146-bin-win-cuda-12.4-x64`).
+   - Fixed `LlamaCppSupervisor` ready-line matching (`listening on http://`) and `LlamaCppBackend.generate_stream()` `chat_template_kwargs: {"enable_thinking": false}` so Qwen3 never burns tokens inside `<think>...</think>` when `no_think=True`.
+   - Loaded with `-ngl 99 --ctx-size 2048 --cache-type-k q8_0 --cache-type-v q8_0 --jinja` in **1.86s**: **`1,659–1,682 MiB` VRAM used** (`>2.3 GiB` free headroom), **`178.6 tok/s`** prompt eval, **`41.29 tok/s`** generation decode, **`552.53 ms`** cold SSE TTFT (`648.58 ms` total response).
+   - *(Note: `ollama serve` was offline during probe; `ollama list` verified 18 local models cached including `llama3.2:3b`, `qwen3-vl:2b`, `gemma3:1b`, `driaforall/tiny-agent-a:1.5b`.)*
+3. **Zero-VRAM Piper Neural TTS (`piper_onnx`):**
+   - Installed `bin/piper/piper/piper.exe` (`2023.11.14-2`) + `static/voices/en_US-lessac-medium.onnx` (`63.2 MB`) + `.onnx.json`.
+   - Direct CLI benchmark: `Real-time factor: 0.0939` (~**10.6x real-time** on i5-4460 CPU, **0 MiB GPU VRAM**).
+   - `TTSService()` auto-discovered `piper_onnx` cleanly: **`2.97s`** WAV + **`46` visemes** in **`744.66 ms`** cold subprocess wall time (`0 MiB` VRAM growth; ~435 ms per-call `.onnx` load overhead noted as future target for a persistent Piper worker daemon).
+4. **Physical Xbox 360 Kinect v1 Live Capture (`bin/kinect_bridge_enhanced.dll` v2.0):**
+   - `KinectConnector.open()`: `opened=True`, `last_hr=0x0`, Full `(C+D+S)` (`640x480` color + `320x240` depth), live room depth **`1,556–3,975 mm`**, native `Face Tracking v2.0` initialized, and `impressioncore.robotics.hcep.v1` emitted before clean `close()`.
+   - *(Room-empty headless capture recorded `scale=0.0` / `0` tracked skeletons because no seated operator stood in FOV during automated verification; wiring `InitAudioCapture(pSensorPtr)` inside `KinectConnector.open()` remains a straightforward follow-up to populate live `INuiAudioBeam` DOA angles automatically on boot.)*

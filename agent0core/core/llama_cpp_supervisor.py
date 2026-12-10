@@ -10,6 +10,7 @@ import collections
 import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -71,6 +72,11 @@ class LlamaCppSupervisor:
         default_context: int = 4096,
         models_dir: Optional[str] = None
     ):
+        project_root = Path(__file__).resolve().parents[2]
+        if binary_path == "llama-server" and not shutil.which("llama-server"):
+            local_llama = project_root / "bin" / "llama" / "llama-server.exe"
+            if local_llama.exists():
+                binary_path = str(local_llama)
         self.binary_path = binary_path
         self.base_port = base_port
         self.max_slots = max_slots
@@ -78,7 +84,7 @@ class LlamaCppSupervisor:
         
         # Resolve models directory
         if models_dir is None:
-            self.models_dir = str(Path(os.getcwd()) / "models")
+            self.models_dir = str(project_root / "models")
         else:
             self.models_dir = models_dir
             
@@ -352,8 +358,13 @@ class LlamaCppSupervisor:
                     captured_logs.append(line_str)
                     
                     if not is_ready[0]:
-                        # Check ready signals
-                        if "HTTP server listening" in line_str:
+                        # Check ready signals across legacy & modern llama-server log formats
+                        lower_line = line_str.lower()
+                        if (
+                            "http server listening" in lower_line
+                            or "listening on http" in lower_line
+                            or "server is listening on" in lower_line
+                        ):
                             is_ready[0] = True
                             ready_event.set()
                         if "error" in line_str.lower():

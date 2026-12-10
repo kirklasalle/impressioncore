@@ -355,7 +355,9 @@ class OllamaBackend(LLMBackend):
             "keep_alive": "15m",
             "options": {"temperature": temperature, "num_predict": max_tokens},
         }
-        if no_think:
+        if no_think and any(
+            tag in self.model.lower() for tag in ("qwen3", "deepseek-r1", "thinking", "qwq")
+        ):
             payload["think"] = False
 
         filt = ThinkingTagFilter(strip_thinking=no_think)
@@ -391,6 +393,19 @@ class OllamaBackend(LLMBackend):
             tail = filt.flush()
             if tail:
                 yield tail
+
+    def list_models(self) -> list[str]:
+        """Return installed model names from local Ollama `/api/tags`, or empty list."""
+        try:
+            import urllib.request
+
+            with urllib.request.urlopen(f"{self.base_url}/api/tags", timeout=2) as resp:
+                if resp.status != 200:
+                    return []
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return [str(m["name"]) for m in (data.get("models") or []) if m.get("name")]
+        except (OSError, ValueError, Exception):
+            return []
 
     def is_available(self) -> bool:
         """Check if Ollama server is running."""
@@ -562,13 +577,15 @@ class LlamaCppBackend(LLMBackend):
 
         messages = _build_chat_messages(prompt, system_prompt, history)
         url = f"{self.base_url}:{self.port}/v1/chat/completions"
-        payload = {
+        payload: dict[str, Any] = {
             "messages": messages,
             "stream": True,
             "cache_prompt": True,
             "temperature": temperature,
             "max_tokens": max_tokens,
         }
+        if no_think:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
         filt = ThinkingTagFilter(strip_thinking=no_think)
 
         async with aiohttp.ClientSession() as session:

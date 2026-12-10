@@ -66,9 +66,26 @@ class FullDuplexSession:
         if llama.is_available():
             self.llm_backend = llama
             return self.llm_backend
-        ollama = OllamaBackend(model=os.environ.get("IMPRESSIONCORE_DUPLEX_MODEL", "qwen3:1.7b"))
-        if ollama.is_available():
-            self.llm_backend = ollama
+
+        explicit_model = os.environ.get("IMPRESSIONCORE_DUPLEX_MODEL", "").strip()
+        probe = OllamaBackend(model=explicit_model or "qwen3:1.7b")
+        if probe.is_available():
+            if not explicit_model:
+                installed = probe.list_models()
+                preferred_order = (
+                    "qwen3:1.7b",
+                    "qwen2.5:3b",
+                    "llama3.2:3b",
+                    "driaforall/tiny-agent-a:1.5b",
+                    "gemma3:1b",
+                    "qwen3-vl:2b",
+                )
+                chosen = next((m for m in preferred_order if m in installed), None)
+                if chosen is None:
+                    chosen = next((m for m in installed if "embedding" not in m.lower()), None)
+                if chosen:
+                    probe.model = chosen
+            self.llm_backend = probe
             return self.llm_backend
         self.llm_backend = get_backend("triad")
         return self.llm_backend

@@ -117,6 +117,8 @@ def test_full_duplex_avatar_viseme_mirror_and_barge_in():
             events.append(ev)
 
         tts = TTSService()
+        tts.piper_bin = None
+        tts.piper_model = ""
         session = FullDuplexSession(
             _send,
             llm_backend=SlowDummyLLM(),
@@ -157,7 +159,10 @@ def test_phase5_api_duplex_avatar_bridge_and_live_virtual_id(tmp_path, monkeypat
 
         avatar_ctrl = LivingAvatarController()
         monkeypatch.setattr(triad_api.api_state, "living_avatar_controller", avatar_ctrl)
-        monkeypatch.setattr(triad_api.api_state, "tts_service", TTSService())
+        tts_api = TTSService()
+        tts_api.piper_bin = None
+        tts_api.piper_model = ""
+        monkeypatch.setattr(triad_api.api_state, "tts_service", tts_api)
         orig_synth = triad_api.api_state.tts_service.synthesize_chunk
         monkeypatch.setattr(
             triad_api.api_state.tts_service,

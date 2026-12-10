@@ -302,6 +302,9 @@ def test_tts_visemes_and_stt_pcm16(tmp_path):
     assert all(visemes[i]["end_ms"] <= visemes[i + 1]["start_ms"] + 1e-6 for i in range(len(visemes) - 1))
 
     tts = TTSService()
+    tts.piper_bin = None
+    tts.piper_model = ""
+    tts.kokoro_model = ""
     res = tts.synthesize_chunk("Hello Kirk!", allow_pyttsx3=False)
     assert res["backend"] == "pcm_fallback"
     assert res["audio_bytes"][:4] == b"RIFF"
@@ -313,7 +316,7 @@ def test_tts_visemes_and_stt_pcm16(tmp_path):
     tts.piper_bin = "piper"
     tts.piper_model = str(fake_model)
 
-    def _fake_piper_run(cmd, input=None, stdout=None, stderr=None, timeout=None, shell=None, check=None):
+    def _fake_piper_run(cmd, input=None, capture_output=None, timeout=None, shell=None, check=None):
         assert shell is False
         out_path = cmd[cmd.index("--output_file") + 1]
         Path(out_path).write_bytes(TTSService._synthesize_fallback_wav("Piper voice"))
@@ -356,6 +359,8 @@ def test_full_duplex_session_barge_in_and_websocket(monkeypatch):
             events.append(ev)
 
         tts = TTSService()
+        tts.piper_bin = None
+        tts.piper_model = ""
         session = FullDuplexSession(
             _capture,
             llm_backend=SlowDummyLLM(),
