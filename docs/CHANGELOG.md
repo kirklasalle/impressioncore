@@ -6,6 +6,14 @@ This file is a mirror. Canonical changelog: docs/reference/CHANGELOG.md.
 Sync policy: docs/process/DOCUMENTATION_CANONICALIZATION_PLAN_20260718.md.
 
 
+## [1.0.8] - 2026-12-10
+
+See the [canonical changelog](reference/CHANGELOG.md#108---2026-12-10) and
+[Living Avatar Run & Test Guide](user/LIVING_AVATAR_RUN_AND_TEST_GUIDE.md) for the one-click
+`launch_living_avatar.bat` orchestrator, `start_full_stack_with_monitor.bat` Python 3.10 path
+fallback, full operator/test guide, and `README.md` updates.
+
+
 ## [1.0.7] - 2026-12-10
 
 See the [canonical changelog](reference/CHANGELOG.md#107---2026-12-10) and

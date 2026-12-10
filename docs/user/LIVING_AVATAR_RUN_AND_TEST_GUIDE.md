@@ -1,0 +1,111 @@
+# ImpressionCore Living Avatar & Official Virtual ID — Run & Test Guide
+
+Complete operational manual for launching, using, and verifying ImpressionCore's full-duplex Living Avatar (`3D Twin` & `Photoreal`), Xbox 360 Kinect v1 RGB-D + 4-mic array, zero-VRAM Piper neural TTS, and Official Virtual ID Vault on Windows.
+
+---
+
+## 1. One-Click All-in-One Launch (`launch_living_avatar.bat`)
+
+From Explorer or any terminal in the repository root, run [launch_living_avatar.bat](../../launch_living_avatar.bat):
+
+```powershell
+cd d:\Projects\impressioncore
+.\launch_living_avatar.bat
+```
+
+What this launcher automates safely:
+1. Validates Python 3.10 (`fastapi`, `uvicorn`, `cv2`), Node/Vite, storage paths, CUDA `llama-server.exe`, `Qwen3-1.7B-Q4_K_M.gguf`, zero-VRAM `piper.exe`, and `static/biometrics/*.onnx`.
+2. Starts local CUDA `llama-server.exe` on `127.0.0.1:8081` (unless already running or `--use-ollama` is passed).
+3. Runs [run_local_runtime.py](../../src/dev_tools/scripts/run_local_runtime.py) with an ephemeral `IMPRESSIONCORE_API_KEY` binding FastAPI (`127.0.0.1:8000`), Vite React UI (`127.0.0.1:5173`), and the autonomous hardware monitor.
+4. Automatically opens **`http://127.0.0.1:5173/`** once Vite is ready (cameras & microphones stay OFF until you explicitly enable them in the browser).
+
+| Flag | Purpose |
+| --- | --- |
+| *(no flags)* | Preflight check → launch CUDA LLM (`8081`) → launch API/UI (`8000`/`5173`) → auto-open browser |
+| `--check-only` | Verify Python, Vite, LLM, Piper, ONNX biometrics, and storage paths without starting servers |
+| `--verify-hardware` | Run `scripts\verify_workstation_live.py` live Kinect + Piper + ONNX + GPU LLM test |
+| `--use-ollama` | Use `ollama serve` (`127.0.0.1:11434`) instead of `llama-server.exe` |
+| `--no-browser` | Skip auto-opening `http://127.0.0.1:5173/` |
+| `--no-monitor` | Omit `--monitor` from `run_local_runtime.py` |
+
+---
+
+## 2. Manual Two-Terminal Launch (For Debugging)
+
+### Terminal 1 — Start the Local GPU Brain
+```powershell
+cd d:\Projects\impressioncore
+& ".\bin\llama\llama-server.exe" `
+  --model ".\models\Qwen3-1.7B-Q4_K_M.gguf" `
+  --host 127.0.0.1 --port 8081 --ctx-size 4096 `
+  --cache-type-k q8_0 --cache-type-v q8_0 --n-gpu-layers 99 --jinja
+```
+*(Alternative: run `ollama serve` instead if you prefer `llama3.2:3b`, `qwen3-vl:2b`, `gemma3:1b`, or other cached Ollama models — ImpressionCore auto-detects whichever backend is online.)*
+
+### Terminal 2 — Start ImpressionCore API + React Dashboard
+```powershell
+cd d:\Projects\impressioncore
+& "G:\Program Files\Python310\python.exe" .\src\dev_tools\scripts\run_local_runtime.py --monitor
+```
+Then open **`http://127.0.0.1:5173/`** in Chrome or Edge.
+
+---
+
+## 3. Using Everything Live in the Browser (`http://127.0.0.1:5173/`)
+
+1. **Enable Kinect / Camera (Explicit Consent):**
+   - Click **Start camera capture** in the top header bar.
+   - Opens your Xbox 360 Kinect v1 (`Full C+D+S+A`: `640x480` color, `320x240` depth, 20-joint skeleton, and `INuiAudioBeam` + DMO AEC 4-mic array), or falls back seamlessly to any standard UVC webcam.
+2. **Dual-Mode Living Avatar (Right Sidebar):**
+   - Click **Activate Living Avatar** (defaults to `Living Avatar (3D / Photoreal)`).
+   - Switch anytime between:
+     - **`3D Twin`:** 60 Hz WebGL stylized avatar with biological `TrueGaze` (VOR + ballistic saccades + blinks), acoustic DOA arc, and synchronized visemes.
+     - **`Photoreal`:** Click **`Scan ID`** to capture a 121-vertex Candide-3 / Kinect Fusion 3D head mesh, or click **`Portrait`** while camera capture is active to stream live Mode B lip-synced, blinking, head-tracked portrait video (`GET /v1/avatar/video/stream`, `0 MiB` extra GPU VRAM).
+3. **Full-Duplex Voice + Instant Barge-In (Chat Composer):**
+   - Click **Start Full-Duplex** above the message bar and allow microphone access (WebRTC AEC/NS/AGC + `16 kHz` binary PCM16 WebSocket).
+   - Speak normally — Silero VAD v6 (`0 MiB` VRAM) detects speech onset/end, Whisper (`tiny.en` CPU) transcribes, `Qwen3-1.7B` streams tokens via CUDA, and persistent warm **Piper TTS** (`151–323 ms`, `0 MiB` VRAM) speaks back with synchronized avatar mouth movement.
+   - Interrupt naturally mid-sentence by speaking or clicking **Barge-In**.
+4. **Official Virtual ID, Sovereign Voice & Persona LoRA (`Virtual ID & Voice` Header Button):**
+   - **Official Virtual ID:** Click **Issue Liveness Challenge** → check **Use Live Backend Sensor** (or use **Browser Cam Fallback**) → **Enroll Virtual ID** (seals Ed25519 `did:key` + InsightFace 512-D / WeSpeaker 256-D AES-256-GCM templates via Windows DPAPI under hard Kinect depth anti-spoofing veto) → **Verify Active DID** & **Verify Signed Provenance Manifest**.
+   - **Sovereign Voice Studio:** Step through the **20-prompt phonetically balanced deck** (`Record Clip` → `Next`) to build your personal voice dataset, generate your GCP Spot Piper VITS training command, and activate custom `.onnx` voices.
+   - **Persona & LoRA Studio:** Add validated Persona / sandboxed `Nexus-L` (`SAFE_LLM_NEXUS_COMMANDS` + Law 8 neutral) / MCP training examples, generate GCP Spot QLoRA commands, and validate/register `.gguf` adapters.
+
+---
+
+## 4. Automated Hardware & Test Commands
+
+- **Live Workstation Hardware Probe** *(sit in front of the Kinect to also record live 121-vertex Candide-3 & skeleton joints)*:
+  ```powershell
+  & "G:\Program Files\Python310\python.exe" d:\Projects\impressioncore\scripts\verify_workstation_live.py
+  ```
+- **Phase 0–6 Regression Suites (37 tests):**
+  ```powershell
+  & "G:\Program Files\Python310\python.exe" -m pytest `
+    src/tests/core/test_phase0_avatar_security.py `
+    src/tests/core/test_phase1_full_duplex_and_mcp.py `
+    src/tests/core/test_phase2_kinect_and_living_avatar.py `
+    src/tests/core/test_phase3_virtual_id_and_voice_cloning.py `
+    src/tests/core/test_phase4_neural_rd_and_lora.py `
+    src/tests/core/test_phase5_end_to_end_integration.py `
+    src/tests/core/test_phase6_production_polish.py -v
+  ```
+- **Full Core Suite (634 tests):**
+  ```powershell
+  & "G:\Program Files\Python310\python.exe" -m pytest src/tests/core/ -m "not slow and not integration" -q
+  ```
+- **Frontend Lint, Build & Proxy Security Tests:**
+  ```powershell
+  npm --prefix d:\Projects\impressioncore\src\interfaces\web_client run lint
+  npm --prefix d:\Projects\impressioncore\src\interfaces\web_client run build
+  node --test d:\Projects\impressioncore\src\interfaces\web_client\runtime-proxy.test.mjs
+  ```
+
+---
+
+## 5. Workstation Hardware & VRAM Budget Profile
+
+- **Workstation:** Windows 10 Pro 64-bit · Intel Core i5-4460 (4C/4T Haswell AVX2) · 32 GB DDR3-1560 · NVIDIA GeForce GTX 1050 Ti (`4,096 MiB` VRAM, DisplayPort monitor output — *no HDMI*).
+- **Memory Allocation:**
+  - `Qwen3-1.7B-Q4_K_M` CUDA (`q8_0` KV cache, `2048–4096` ctx): **`~1,682–1,743 MiB` VRAM** (`> 2.3 GiB` free headroom).
+  - Silero VAD v6 + Whisper `tiny.en` + Persistent Piper TTS + InsightFace `w600k_mbf.onnx` + WeSpeaker `voxceleb_resnet34_LM.onnx` + Mode B `PhotorealVideoWorker`: **`0 MiB` VRAM** (all CPU-bound).
+- **Optional Future Unlock:** Moving the HP Z24x DisplayPort cable onto the motherboard Intel HD 4600 iGPU via Lenovo BIOS (*Devices → Video Setup → Active Video: `IGD`, Multi-Monitor: `Enabled`*) reclaims an additional `+450–650 MiB` CUDA VRAM whenever desired, without affecting ImpressionCore today.

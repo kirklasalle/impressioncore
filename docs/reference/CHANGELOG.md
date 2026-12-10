@@ -13,6 +13,14 @@
 # Changelog
 
 
+## [1.0.8] - 2026-12-10
+
+### All-in-One Launcher, Run/Test Documentation & README Refresh
+
+- **One-Click Living Avatar Launcher (`launch_living_avatar.bat`, `src/dev_tools/scripts/start_full_stack_with_monitor.bat`):** Added root Windows batch launcher performing environment/storage/binary preflight (`--check-only`), live hardware verification (`--verify-hardware`), automatic local CUDA `llama-server` (`8081`) or `--use-ollama` (`11434`) boot, supervised `run_local_runtime.py --monitor` startup (`8000`/`5173`), and automatic browser launch once Vite listens (`--no-browser` opt-out); added explicit `G:\Program Files\Python310\python.exe` fallback to `start_full_stack_with_monitor.bat`.
+- **Run/Test Guide & README Sync (`docs/user/LIVING_AVATAR_RUN_AND_TEST_GUIDE.md`, `README.md`):** Documented end-to-end launch modes, browser walkthrough (`Start camera capture`, `Activate Living Avatar`, `3D Twin`/`Photoreal`/`Scan ID`/`Portrait`, `Start Full-Duplex`/`Barge-In`, 3-tab `Virtual ID & Voice` Studio), automated verification commands, and GTX 1050 Ti DisplayPort VRAM budgets; updated `README.md` quick-start, release banner (`v1.0.8`), and Documentation Portal.
+
+
 ## [1.0.7] - 2026-12-10
 
 ### Phase 6 Production Polish & Workstation Runtime Provisioning

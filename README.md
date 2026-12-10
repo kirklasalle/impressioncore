@@ -35,6 +35,8 @@ Next gates: certified native B1/B2 execution and B3 reference dimensions, real h
 
 > **Security & Correctness Update (November 16, 2026 — `v1.0.1`):** Completed Phase 1–3 engineering hardening: Flask Builder (`src/interfaces/web/server.py`) binds `127.0.0.1` with `debug=False` by default, uses `get_allowed_origins()` CORS, enforces `IMPRESSIONCORE_API_KEY` (`X-API-Key`) or session auth on `/api/*`, confines Workbench file reads (`bounded_file`), uses `weights_only=True` for active checkpoint loads, fixes B3 causal attention/FAISS retrieval and TurboQuant non-pow2/passthrough behavior, replaces XOR fallbacks with `AESGCM`/`ChaCha20Poly1305` AEAD, fixes `AESEncryption.decrypt_file` EOF loop, replaces `eval()`/`os.system()`, adds live `GuardianAgent` checks, and updates `Dockerfile.python`/dependencies. See [CHANGELOG.md](CHANGELOG.md) and [BUILDER_PLATFORM_AUDIT_20261102.md](docs/analysis_reports/BUILDER_PLATFORM_AUDIT_20261102.md#immediate-blockers--phase-23-remediation-addendum--november-16-2026).
 
+> **Living Avatar & Sovereign Virtual ID Release (December 10, 2026 — `v1.0.8`):** Completed Phases 0–6 end-to-end delivery: full-duplex WebRTC AEC voice pipeline with CPU Silero VAD v6, persistent warm zero-VRAM Piper neural TTS (`151–323 ms`), real async JSON-RPC 2.0 MCP client, compiled x64 `bin/kinect_bridge_enhanced.dll` v2.0 (`121`-pt Candide-3 + `Full C+D+S+A` 4-mic `INuiAudioBeam` auto-init + `TrueGaze` Law-8-neutral controller), Dual-Mode `LivingAvatarCanvas` (`3D Twin` & `Photoreal` Mode B portrait video / Kinect Fusion mesh), Windows DPAPI + AES-256-GCM + Ed25519 `did:key` Virtual ID Vault (`w600k_mbf.onnx` + `voxceleb_resnet34_LM.onnx` + Kinect 3D depth veto), Turnkey Voice & Persona LoRA Studio, CUDA `llama-server b13146` (`Qwen3-1.7B-Q4_K_M`, `41.29 tok/s` in `~1.7 GiB` on GTX 1050 Ti), and one-click [`launch_living_avatar.bat`](launch_living_avatar.bat). See [`LIVING_AVATAR_RUN_AND_TEST_GUIDE.md`](docs/user/LIVING_AVATAR_RUN_AND_TEST_GUIDE.md) and [`CHANGELOG.md`](CHANGELOG.md).
+
 ## 🌟 **Project Overview**
 
 ImpressionCore represents a **paradigm-shifting breakthrough** in AI democratization, making professional-grade AI training accessible on consumer hardware valued at $150–250. Through documented **world-first achievements** beginning in 2025 and accelerating through 2026, ImpressionCore has fundamentally transformed how AI models are designed, distilled, trained, served, and governed — evolving from a knowledge distillation framework into a full **brain-inspired, multimodal, agentic AI platform**.
@@ -357,8 +359,10 @@ pip install -r requirements.txt
 launch_builder.bat
 # Or: python src/interfaces/web/server.py --port 5000
 
-# 5. Launch System B: ImpressionCore Runtime & Frontend (Ports 8000 & 5173)
-launch_impressioncore.bat
+# 5. Launch System B: Living Avatar + Full-Duplex Runtime & Frontend (LLM 8081, API 8000, UI 5173)
+launch_living_avatar.bat
+# Or run live hardware self-test: scripts/verify_workstation_live.py
+# Or run API+UI stack only: launch_impressioncore.bat
 ```
 
 ### **Automated End-to-End Verification**
@@ -375,6 +379,8 @@ python src/dev_tools/exercise_builder_site.py
 
 | Document | Purpose |
 | --- | --- |
+| **[🎙️ Living Avatar Run & Test Guide](docs/user/LIVING_AVATAR_RUN_AND_TEST_GUIDE.md)** | One-click launcher, dual-mode avatar walkthrough, Virtual ID/Voice/LoRA studio, and verification commands |
+| **[🧠 Full-Duplex Living Avatar R&D Spec](docs/architecture/FULL_DUPLEX_LIVING_AVATAR_RD_2026.md)** | Complete Phase 0–6 technical architecture, hardware physics, and workstation benchmark ledger |
 | **[⚡ User Guide](docs/user/user_guide.md)** | Step-by-step user manual with 10-step model building guide and live UI screenshots |
 | **[🏗️ Model Developer Guide](docs/developer/model_developer_guide.md)** | Architectural specs, mathematical formulations, and PyTorch implementations |
 | **[🔬 2026 Models Deep Audit & Roadmap](docs/analysis_reports/impressioncore_models_deep_audit_and_roadmap_2026.md)** | Comprehensive audit of B1, B2, B3, C1, GGUF quantization, and roadmap |
@@ -407,4 +413,4 @@ copies or substantial portions of the Software.
 ---
 
 **ImpressionCore: Democratizing AI, One GPU at a Time™**  
-*Founded by Kirk LaSalle — Version 1.0.0 — Canonical 2026 Release*
+*Founded by Kirk LaSalle — Version 1.0.8 — Canonical 2026 Release*

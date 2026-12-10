@@ -11,6 +11,8 @@ if exist "%REPO_ROOT%\.venv310\Scripts\python.exe" (
 ) else if exist "%REPO_ROOT%\.venv\Scripts\python.exe" (
     set "VENV_DIR=.venv"
     set "PY_EXE=%REPO_ROOT%\.venv\Scripts\python.exe"
+) else if exist "G:\Program Files\Python310\python.exe" (
+    set "PY_EXE=G:\Program Files\Python310\python.exe"
 ) else (
     for /f "delims=" %%p in ('where python 2^>nul') do if not defined PY_EXE set "PY_EXE=%%p"
 )

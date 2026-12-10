@@ -3,6 +3,14 @@
 All notable changes to the ImpressionCore project are documented in this file.
 
 
+## [1.0.8] - 2026-12-10
+
+### All-in-One Launcher, Run/Test Documentation & README Refresh
+
+- **All-in-One Launcher ([`launch_living_avatar.bat`](launch_living_avatar.bat)) & Batch Hardening:** Added single-command launcher validating Python 3.10+, Node/Vite, storage paths, CUDA `llama-server`, `Qwen3-1.7B-Q4_K_M`, Piper TTS, and ONNX biometrics; launching local LLM (`8081` or `--use-ollama`), `run_local_runtime.py --monitor` (`8000`/`5173`), and auto-opening `http://127.0.0.1:5173/` (`--check-only`, `--verify-hardware`, `--no-browser`, `--no-monitor` supported). Added `G:\Program Files\Python310\python.exe` fallback to `src/dev_tools/scripts/start_full_stack_with_monitor.bat`.
+- **Documentation & README Sync:** Created [LIVING_AVATAR_RUN_AND_TEST_GUIDE.md](docs/user/LIVING_AVATAR_RUN_AND_TEST_GUIDE.md) and updated [README.md](README.md) (Phase 0–6 Living Avatar overview, quick-start launcher, and Documentation Portal links).
+
+
 ## [1.0.7] - 2026-12-10
 
 ### Phase 6 Production Polish & Workstation Runtime Provisioning
