@@ -13,6 +13,15 @@
 # Changelog
 
 
+## [1.0.9] - 2026-12-10
+
+### Crash-Proof Living Avatar Launcher & Persistent JSONL Logtracing
+
+- **Python Launcher & Structured Logtracing (`src/dev_tools/scripts/launch_living_avatar.py`, `launch_living_avatar.bat`):** Fixed multi-line `cmd.exe` syntax crash and stale `%ERRORLEVEL%` inside `launch_living_avatar.bat` by moving preflight (`enforce_data_drive()` + `PYTHONPATH` injection), port checks, CUDA `llama-server` / Ollama startup, service supervision, readiness probes (`_NO_PROXY_OPENER` + `NO_PROXY=127.0.0.1,localhost`), and shutdown into `launch_living_avatar.py`, leaving a 49-line pure-ASCII CRLF batch wrapper with crash pause and `logs/launcher/launcher_boot.log`. Added millisecond-timestamped `launcher_latest.log`, structured JSONL `launcher_trace_latest.jsonl`, and per-child `llama_server_latest.log`, `triad_api_latest.log`, `vite_latest.log`, `monitor_latest.log` with `IMPRESSIONCORE_API_KEY` / `Bearer` secret redaction plus `--smoke-test` and `--no-pause`.
+- **Windows Console & Sidecar Hardening (`src/interfaces/triad_api.py`, `src/core/utils/vrgc_autonomous_monitor.py`, `src/dev_tools/scripts/run_local_runtime.py`):** Guarded `ConsoleLogger.write()` against `cp1252` `UnicodeEncodeError`, reconfigured stdio to UTF-8, skipped `os.system('cls')` when non-TTY or `IMPRESSIONCORE_NO_CLS=1`, replaced emoji in monitor crash handler, added `logs/launcher/local_runtime_latest.log`, and kept optional monitor exit non-fatal to API/UI.
+- **Verification:** Added `src/tests/core/test_launcher_logtracing.py` (`7 passed`), verified **49 passed** across Phase 0–6 + launcher tests, `ruff check` **0 errors**, and live `cmd /c "launch_living_avatar.bat --no-browser --no-pause --smoke-test"` **passed** (`api=200`, `vite=200`, `llm=200`, clean teardown).
+
+
 ## [1.0.8] - 2026-12-10
 
 ### All-in-One Launcher, Run/Test Documentation & README Refresh

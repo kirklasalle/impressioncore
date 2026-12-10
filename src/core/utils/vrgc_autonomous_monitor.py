@@ -39,12 +39,15 @@ Sacred Covenant: ACTIVE
 Mission: B1 Training Excellence Oversight
 """
 
-import os
-import json
 import argparse
+import json
+import os
 import subprocess
+import sys
 import time
+import traceback
 from collections import deque
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -75,6 +78,10 @@ class VRGCSimpleMonitor:
     """
 
     def __init__(self):
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                with suppress(Exception):
+                    stream.reconfigure(encoding="utf-8", errors="replace")
         self.console = Console() if RICH_AVAILABLE else None
         self.start_time = datetime.now()
         self.current_quality = 8.7
@@ -106,11 +113,13 @@ class VRGCSimpleMonitor:
         self.telemetry_dir = Path("logs")
         self.telemetry_latest_path = self.telemetry_dir / "vrgc_monitor_latest.json"
         self.telemetry_events_path = self.telemetry_dir / "vrgc_monitor_events.jsonl"
-        
+
         self.system_monitor = SystemMonitor() if SYSTEM_MONITOR_AVAILABLE else None
 
     def clear_screen(self):
-        """Clear terminal screen properly"""
+        """Clear terminal screen properly when attached to an interactive TTY."""
+        if os.environ.get("IMPRESSIONCORE_NO_CLS") == "1" or not sys.stdout.isatty():
+            return
         if os.name == 'nt':  # Windows
             os.system('cls')
         else:  # Unix/Linux/MacOS
@@ -514,6 +523,11 @@ class VRGCSimpleMonitor:
 
 def main():
     """Main execution function"""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            with suppress(Exception):
+                stream.reconfigure(encoding="utf-8", errors="replace")
+
     parser = argparse.ArgumentParser(description="VRGC autonomous monitor")
     parser.add_argument("--update-interval", type=int, default=5, help="Seconds between monitoring cycles")
     parser.add_argument("--max-cycles", type=int, default=None, help="Optional max cycles for smoke runs")
@@ -530,7 +544,8 @@ def main():
     try:
         monitor.run_continuous_monitoring(update_interval=args.update_interval, max_cycles=args.max_cycles)
     except Exception as e:
-        print(f"🚨 Monitor error: {e}")
+        print(f"[ERROR] Monitor error: {e}", file=sys.stderr)
+        print(traceback.format_exc(), file=sys.stderr)
         return 1
 
     return 0

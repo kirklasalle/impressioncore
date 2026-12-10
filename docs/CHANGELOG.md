@@ -6,6 +6,15 @@ This file is a mirror. Canonical changelog: docs/reference/CHANGELOG.md.
 Sync policy: docs/process/DOCUMENTATION_CANONICALIZATION_PLAN_20260718.md.
 
 
+## [1.0.9] - 2026-12-10
+
+See the [canonical changelog](reference/CHANGELOG.md#109---2026-12-10) and
+[Living Avatar Run & Test Guide](user/LIVING_AVATAR_RUN_AND_TEST_GUIDE.md#logtracing--crash-diagnostics-logslauncher)
+for the crash-proof Python launcher orchestrator (`launch_living_avatar.py`), persistent
+`logs/launcher/` JSONL + per-service logtracing with secret redaction, Windows UTF-8/non-TTY
+hardening, loopback proxy bypass, `--smoke-test` live stack verification, and **49/49** passing tests.
+
+
 ## [1.0.8] - 2026-12-10
 
 See the [canonical changelog](reference/CHANGELOG.md#108---2026-12-10) and

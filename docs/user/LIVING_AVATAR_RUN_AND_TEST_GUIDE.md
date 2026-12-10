@@ -14,19 +14,36 @@ cd d:\Projects\impressioncore
 ```
 
 What this launcher automates safely:
-1. Validates Python 3.10 (`fastapi`, `uvicorn`, `cv2`), Node/Vite, storage paths, CUDA `llama-server.exe`, `Qwen3-1.7B-Q4_K_M.gguf`, zero-VRAM `piper.exe`, and `static/biometrics/*.onnx`.
-2. Starts local CUDA `llama-server.exe` on `127.0.0.1:8081` (unless already running or `--use-ollama` is passed).
-3. Runs [run_local_runtime.py](../../src/dev_tools/scripts/run_local_runtime.py) with an ephemeral `IMPRESSIONCORE_API_KEY` binding FastAPI (`127.0.0.1:8000`), Vite React UI (`127.0.0.1:5173`), and the autonomous hardware monitor.
-4. Automatically opens **`http://127.0.0.1:5173/`** once Vite is ready (cameras & microphones stay OFF until you explicitly enable them in the browser).
+1. Validates Python 3.10 (`fastapi`, `uvicorn`, `cv2`), Node/Vite, storage paths (`enforce_data_drive()`), CUDA `llama-server.exe`, `Qwen3-1.7B-Q4_K_M.gguf`, zero-VRAM `piper.exe`, and `static/biometrics/*.onnx` inside the Python orchestrator ([launch_living_avatar.py](../../src/dev_tools/scripts/launch_living_avatar.py)).
+2. Starts local CUDA `llama-server.exe` on `127.0.0.1:8081` (unless already running or `--use-ollama` is passed) with loopback proxy bypass (`_NO_PROXY_OPENER` + `NO_PROXY=127.0.0.1,localhost`).
+3. Supervises `triad_api.py` (`127.0.0.1:8000`), Vite React UI (`127.0.0.1:5173`), and non-fatal `vrgc_autonomous_monitor.py` with an ephemeral `IMPRESSIONCORE_API_KEY` (never written to logs).
+4. Automatically opens **`http://127.0.0.1:5173/`** once both API (`/health/live`) and Vite (`/`) return HTTP `200` (cameras & microphones stay OFF until you explicitly enable them in the browser). On any non-zero failure, the console pauses and points directly to `logs/launcher/launcher_latest.log` instead of closing silently.
 
 | Flag | Purpose |
 | --- | --- |
 | *(no flags)* | Preflight check → launch CUDA LLM (`8081`) → launch API/UI (`8000`/`5173`) → auto-open browser |
 | `--check-only` | Verify Python, Vite, LLM, Piper, ONNX biometrics, and storage paths without starting servers |
-| `--verify-hardware` | Run `scripts\verify_workstation_live.py` live Kinect + Piper + ONNX + GPU LLM test |
+| `--smoke-test` | Boot real LLM (`8081`), API (`8000`), Vite (`5173`), and monitor, assert HTTP `200` on all endpoints, then tear down spawned children cleanly |
+| `--verify-hardware` | Run `scripts\verify_workstation_live.py` live Kinect + Piper + ONNX + GPU LLM test (teed to `logs/launcher/verify_hardware_latest.log`) |
 | `--use-ollama` | Use `ollama serve` (`127.0.0.1:11434`) instead of `llama-server.exe` |
 | `--no-browser` | Skip auto-opening `http://127.0.0.1:5173/` |
-| `--no-monitor` | Omit `--monitor` from `run_local_runtime.py` |
+| `--no-monitor` | Omit `vrgc_autonomous_monitor.py` sidecar |
+| `--no-pause` | Skip `pause` on non-zero batch exit (for CI / automated invocations) |
+
+### Logtracing & Crash Diagnostics (`logs/launcher/`)
+
+Every invocation of `launch_living_avatar.bat` writes gitignored session + `*_latest.*` logs under `logs/launcher/` (all secrets such as `IMPRESSIONCORE_API_KEY` and `Bearer` headers are automatically replaced with `[REDACTED]`):
+
+| File | Contents |
+| --- | --- |
+| `logs/launcher/launcher_latest.log` | Millisecond-timestamped human-readable session log (`launcher_<session_id>.log` archived alongside) |
+| `logs/launcher/launcher_trace_latest.jsonl` | Structured JSONL lifecycle events (`boot`, `preflight_item`, `ports_clear`, `llm_ready`, `service_started`, `vite_ready`, `api_ready`, `stack_ready`, `smoke_test_passed`, `crash_traceback`, `service_stopped`) |
+| `logs/launcher/llama_server_latest.log` | Live stdout/stderr from `llama-server.exe` |
+| `logs/launcher/triad_api_latest.log` | Live stdout/stderr from `src/interfaces/triad_api.py` (in addition to `logs/triad_api_console.log`) |
+| `logs/launcher/vite_latest.log` | Live stdout/stderr from Vite dev server |
+| `logs/launcher/monitor_latest.log` | Live telemetry output from `vrgc_autonomous_monitor.py` |
+| `logs/launcher/launcher_boot.log` | Pre-Python batch bootstrap and non-zero exit records |
+| `logs/launcher/local_runtime_latest.log` | Child supervisor log when launching via `run_local_runtime.py` directly |
 
 ---
 

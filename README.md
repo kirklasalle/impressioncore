@@ -361,6 +361,8 @@ launch_builder.bat
 
 # 5. Launch System B: Living Avatar + Full-Duplex Runtime & Frontend (LLM 8081, API 8000, UI 5173)
 launch_living_avatar.bat
+# Smoke-test full live stack with persistent traces in logs\launcher\launcher_latest.log:
+launch_living_avatar.bat --no-browser --no-pause --smoke-test
 # Or run live hardware self-test: scripts/verify_workstation_live.py
 # Or run API+UI stack only: launch_impressioncore.bat
 ```
@@ -413,4 +415,4 @@ copies or substantial portions of the Software.
 ---
 
 **ImpressionCore: Democratizing AI, One GPU at a Time™**  
-*Founded by Kirk LaSalle — Version 1.0.8 — Canonical 2026 Release*
+*Founded by Kirk LaSalle — Version 1.0.9 — Canonical 2026 Release*

@@ -1,13 +1,10 @@
 import asyncio
-import base64
 import logging
 import os
 import sys
-import threading
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
-from typing import Any
 
 # Compute paths
 _THIS_DIR = Path(__file__).resolve().parent
@@ -21,17 +18,16 @@ try:
     import cv2
 except ImportError:
     cv2 = None
-import numpy as np
 import uvicorn
-from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
 
 from src.interfaces import api_state
 from src.interfaces.runtime_access import RuntimeAccessMiddleware
 from src.orchestrator.system_logger import log_event
+
 
 # --- Console Redirection Logic ---
 class ConsoleLogger:
@@ -41,7 +37,12 @@ class ConsoleLogger:
         self.log = open(filepath, "a", encoding="utf-8", buffering=1)
 
     def write(self, message):
-        self.terminal.write(message)
+        try:
+            self.terminal.write(message)
+        except UnicodeEncodeError:
+            enc = getattr(self.terminal, "encoding", None) or "ascii"
+            safe = message.encode(enc, errors="replace").decode(enc, errors="replace")
+            self.terminal.write(safe)
         self.log.write(message)
         self.log.flush()
 
@@ -51,6 +52,11 @@ class ConsoleLogger:
 
     def isatty(self):
         return self.terminal.isatty()
+
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        with suppress(Exception):
+            _stream.reconfigure(encoding="utf-8", errors="replace")
 
 os.makedirs("logs", exist_ok=True)
 console_log_path = os.path.join("logs", "triad_api_console.log")
@@ -76,16 +82,16 @@ for logger_name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
 print(f"\n--- API SESSION START: {time.strftime('%Y-%m-%d %H:%M:%S')} ---")
 
 # Imports for initialization
+from src.core.config.runtime_mode_config import load_runtime_mode_config
 from src.intelligence.stt_service import STTService
 from src.intelligence.tts_service import TTSService
-from src.core.config.runtime_mode_config import load_runtime_mode_config
 from src.interfaces.telemetry_manager import get_telemetry_manager
 from src.orchestrator.kinect_fusion_adapter import KinectFusionAdapter
 from src.orchestrator.living_avatar_controller import LivingAvatarController
-from src.orchestrator.session_manager import session_manager
 from src.orchestrator.runtime_mode_controller import RuntimeModeController
 from src.orchestrator.unified_triad import UnifiedBrainTriad
 from src.vision.sensor_provider import SensorProviderManager, VisionLayerSensorProvider
+
 
 def initialize_runtime() -> None:
     """Initialize heavyweight resources off the HTTP event loop."""
@@ -278,7 +284,7 @@ async def system_monitor():
     return FileResponse(str(monitor_path), media_type="text/html")
 
 # --- Import and Include Domain Routers ---
-from src.interfaces.routes import system, agent0, vision, audio, rlm, chat, avatar, identity, lora
+from src.interfaces.routes import agent0, audio, avatar, chat, identity, lora, rlm, system, vision
 
 app.include_router(system.router)
 app.include_router(agent0.router)

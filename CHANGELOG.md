@@ -3,6 +3,15 @@
 All notable changes to the ImpressionCore project are documented in this file.
 
 
+## [1.0.9] - 2026-12-10
+
+### Crash-Proof Living Avatar Launcher & Persistent JSONL Logtracing
+
+- **Python Launcher & Structured Logtracing (`src/dev_tools/scripts/launch_living_avatar.py`, `launch_living_avatar.bat`):** Replaced fragile multi-line `cmd.exe` inline Python and `%ERRORLEVEL%` logic with a pure-ASCII CRLF wrapper delegating all preflight, port checks, LLM boot, API/UI/monitor supervision, loopback HTTP proxy bypass (`_NO_PROXY_OPENER` + `NO_PROXY=127.0.0.1,localhost`), and crash pause to `launch_living_avatar.py`. Added gitignored persistent logs (`logs/launcher/launcher_latest.log`, `launcher_trace_latest.jsonl`, per-service `*_latest.log`, and `launcher_boot.log`) with strict `IMPRESSIONCORE_API_KEY` / `Bearer` secret redaction and `--smoke-test` / `--no-pause` modes.
+- **Windows UTF-8 & Non-Fatal Monitor Hardening (`src/interfaces/triad_api.py`, `src/core/utils/vrgc_autonomous_monitor.py`, `src/dev_tools/scripts/run_local_runtime.py`):** Added `UnicodeEncodeError` safe fallback in `ConsoleLogger.write()`, `UTF-8` stream reconfiguration, `IMPRESSIONCORE_NO_CLS=1` / non-TTY guard on `clear_screen()`, ASCII-safe monitor crash handler, `local_runtime_latest.log`, and non-fatal optional monitor supervision.
+- **Verification:** **49 passed** across Phase 0–6 suites + `src/tests/core/test_launcher_logtracing.py` (`7` new logtracing/redaction/proxy/encoding tests), `ruff check` **0 errors**, and live `cmd /c "launch_living_avatar.bat --no-browser --no-pause --smoke-test"` **passed** (`api=200`, `vite=200`, `llm=200`, clean teardown).
+
+
 ## [1.0.8] - 2026-12-10
 
 ### All-in-One Launcher, Run/Test Documentation & README Refresh
