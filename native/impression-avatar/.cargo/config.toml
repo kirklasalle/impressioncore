@@ -1,0 +1,3 @@
+# Pin Cargo build target directory off C:\ onto G:\ImpressionCore_Runtime (HW-01)
+[build]
+target-dir = "G:/ImpressionCore_Runtime/cargo_target"

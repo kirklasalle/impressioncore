@@ -1,8 +1,20 @@
 @echo off
-REM Build script for Kinect Enhanced Bridge v2.0 DLL (x64)
-REM Requires: Visual Studio 2022 Build Tools, Kinect SDK 1.8, Kinect Developer Toolkit 1.8
+REM Build script for Kinect Enhanced Bridge v3.0 DLL (x64, C++20)
+REM Scratch/object outputs pinned to G:\ImpressionCore_Runtime\cmake_build to preserve C:\ free space.
 
+setlocal EnableExtensions
 cd /d "%~dp0"
+
+if exist "G:\" (
+    set "BUILD_SCRATCH=G:\ImpressionCore_Runtime\cmake_build"
+    set "TEMP=G:\ImpressionCore_Runtime\temp"
+    set "TMP=G:\ImpressionCore_Runtime\temp"
+) else (
+    set "BUILD_SCRATCH=d:\Projects\impressioncore\.runtime_scratch\cmake_build"
+)
+if not exist "%BUILD_SCRATCH%" mkdir "%BUILD_SCRATCH%"
+if not exist "%TEMP%" mkdir "%TEMP%"
+
 echo [BUILD] Setting up Visual Studio 2022 x64 environment...
 call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
 
@@ -14,10 +26,11 @@ set "OUT_DIR=d:\Projects\impressioncore\bin"
 
 if not exist "%OUT_DIR%" mkdir "%OUT_DIR%"
 
-echo [BUILD] Compiling %SRC_FILE% -> %OUT_DIR%\%OUT_FILE% ...
-cl /LD /EHsc /O2 /MD "%SRC_FILE%" ^
+echo [BUILD] Compiling %SRC_FILE% (v3.0 C++20) -> %OUT_DIR%\%OUT_FILE% ...
+cl /std:c++20 /LD /EHsc /O2 /MD "%SRC_FILE%" ^
     /I"%KINECT_SDK%\inc" ^
     /I"%KINECT_TOOLKIT%\inc" ^
+    /Fo"%BUILD_SCRATCH%\kinect_bridge_enhanced.obj" ^
     /Fe"%OUT_DIR%\%OUT_FILE%" ^
     /link /LIBPATH:"%KINECT_SDK%\lib\amd64" ^
           /LIBPATH:"%KINECT_TOOLKIT%\Lib\amd64" ^

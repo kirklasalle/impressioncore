@@ -1,0 +1,14 @@
+[package]
+name = "impression-avatar"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "impression-avatar"
+path = "src/main.rs"
+
+[dependencies]
+impression-avatar-core = { path = "../avatar-core" }
+impression-kinect-ffi = { path = "../kinect-ffi" }

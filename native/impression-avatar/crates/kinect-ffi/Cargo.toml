@@ -1,0 +1,12 @@
+[package]
+name = "impression-kinect-ffi"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+impression-avatar-core = { path = "../avatar-core" }
+
+[lib]
+path = "src/lib.rs"
