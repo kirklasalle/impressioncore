@@ -3,6 +3,15 @@
 All notable changes to the ImpressionCore project are documented in this file.
 
 
+## [1.0.11] - 2026-12-29
+
+### Passive Kinect Readiness Detection, Truthful Capture Lifecycle & Live NVML VRAM Telemetry
+
+- **Passive Kinect v1 & Camera Readiness Probe (`src/interfaces/routes/system.py`, `src/interfaces/routes/vision.py`, `src/orchestrator/orbcloud_vision.py`, `src/orchestrator/sensory_intelligence.py`):** Added zero-capture `Kinect10.dll` (`NuiGetSensorCount`) + DirectShow passive sensor detection so connected Xbox 360 Kinect v1 / UVC sensors appear immediately on boot (`cameras_detected: 1`, `kinect_detected: True`) while capture stays safely in standby. Added `operator_stopped` tracking so initial standby never misreports `"Capture stopped by operator"`, initialized `OrbCloudVision._is_running = False` to fix `/v1/system/debug` & `/v1/vision/trace`, and ignored virtual Hyper-V `Microsoft RemoteFX Synth3D VSP Driver` false advisories.
+- **NVML Physical VRAM Telemetry & `pynvml` Deprecation Fix (`src/core/utils/gpu_vram_telemetry.py`, `src/interfaces/telemetry_manager.py`, `src/orchestrator/unified_triad.py`, `pyproject.toml`, `src/interfaces/web_client/src/App.jsx`):** Replaced deprecated `pynvml` with `nvidia-ml-py` (eliminating `torch.cuda` `FutureWarning`), added cached system-wide NVML VRAM telemetry across all processes (including C++ `llama-server.exe`), added **`VRAM Usage`** right next to **`RAM Usage`** in the ORBOS System Readiness Audit header bar, fixed `App.jsx` `/v1/vision/telemetry` polling clobbering `telemetry.system`, and updated the checklist to show `READY (STANDBY)` / `1 ready (Xbox 360 Kinect v1)` (`6 PASS`).
+- **Verification:** **39 passed** in `test_readiness_audit_and_vram.py` + `test_kinect_audio_health.py` + `test_hardware_suppression.py` + `test_fps_and_vram_optimization.py` + `test_launcher_logtracing.py`, `ruff check` **0 errors**, ESLint **0 warnings**, `vite build` **1417 modules**, and live `launch_living_avatar.bat --no-browser --no-pause --smoke-test` **passed** (`cameras_detected=1, kinect_detected=True, operator_stopped=False, vram=1.84/4.0 GB (46.0%)`).
+
+
 ## [1.0.10] - 2026-12-10
 
 ### Kinect FPS Recovery & GTX 1050 Ti VRAM Offload Optimization

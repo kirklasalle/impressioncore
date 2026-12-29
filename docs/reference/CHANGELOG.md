@@ -13,6 +13,15 @@
 # Changelog
 
 
+## [1.0.11] - 2026-12-29
+
+### Passive Kinect Readiness Detection, Truthful Capture Lifecycle & Live NVML VRAM Telemetry
+
+- **Passive Kinect/UVC Sensor Discovery & Truthful Standby State (`src/interfaces/routes/system.py`, `src/interfaces/routes/vision.py`, `src/orchestrator/orbcloud_vision.py`, `src/orchestrator/sensory_intelligence.py`):** Added passive `Kinect10.dll` (`NuiGetSensorCount`) and DirectShow sensor enumeration without calling `NuiInitialize` or opening streams so `/v1/system/status` and `/v1/hardware` report connected Kinect v1 / UVC sensors immediately on boot; added `operator_stopped` lifecycle tracking (`False` on boot, `True` only on explicit operator stop); initialized `OrbCloudVision._is_running = False` and guarded `/v1/system/debug`, `/v1/system/verify`, and `/v1/vision/trace`; suppressed virtual `Microsoft RemoteFX Synth3D VSP Driver` false-positive advisories.
+- **System-Wide NVML VRAM Telemetry & UI Readiness Fixes (`src/core/utils/gpu_vram_telemetry.py`, `src/interfaces/telemetry_manager.py`, `src/orchestrator/unified_triad.py`, `pyproject.toml`, `src/interfaces/web_client/src/App.jsx`):** Replaced deprecated `pynvml` distribution with `nvidia-ml-py>=12.535.0`; added 1-second-cached `get_system_vram_snapshot()` measuring physical GPU VRAM across Python and external `llama-server.exe`; rendered **`VRAM Usage`** next to **`RAM Usage`** in `SystemStatusOverlay`; preserved `telemetry.system` across `/v1/vision/telemetry` polling; updated `Vision Subsystem` (`READY (STANDBY)`) and `Camera Detection` (`1 ready (Xbox 360 Kinect v1)`) checks so all 6 readiness items pass cleanly on boot.
+- **Verification:** Added `src/tests/core/test_readiness_audit_and_vram.py` (`4 passed`), verified **39 passed** across readiness/Kinect/VRAM/launcher suites, `ruff check` **0 errors**, ESLint **0 warnings**, `vite build` **1417 modules**, and live `launch_living_avatar.bat --no-browser --no-pause --smoke-test` **passed** (`cameras_detected=1, kinect_detected=True, operator_stopped=False, vram=1.84/4.0 GB (46.0%)`).
+
+
 ## [1.0.10] - 2026-12-10
 
 ### Kinect FPS Recovery & GTX 1050 Ti VRAM Offload Optimization

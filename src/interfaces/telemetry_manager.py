@@ -85,6 +85,9 @@ class TelemetryManager:
         # 1. System Resources
         cpu_usage = psutil.cpu_percent(interval=None)
         ram = psutil.virtual_memory()
+        from src.core.utils.gpu_vram_telemetry import get_system_vram_snapshot
+
+        vram = get_system_vram_snapshot()
 
         # 2. Vision Metrics
         vision_stats = {
@@ -127,7 +130,7 @@ class TelemetryManager:
 
         runtime_modes = None
         if self.triad and hasattr(self.triad, "runtime_mode_controller"):
-            controller = getattr(self.triad, "runtime_mode_controller")
+            controller = self.triad.runtime_mode_controller
             try:
                 controller.refresh(self.triad)
                 runtime_modes = controller.get_state()
@@ -140,7 +143,11 @@ class TelemetryManager:
                 "cpu_percent": cpu_usage,
                 "ram_percent": ram.percent,
                 "ram_used_gb": round(ram.used / (1024**3), 2),
-                "ram_total_gb": round(ram.total / (1024**3), 2)
+                "ram_total_gb": round(ram.total / (1024**3), 2),
+                "vram_percent": vram["vram_percent"],
+                "vram_used_gb": vram["vram_used_gb"],
+                "vram_total_gb": vram["vram_total_gb"],
+                "gpu_name": vram["gpu_name"],
             },
             "vision": vision_stats,
             "audio": audio_stats,

@@ -183,6 +183,10 @@ class SensoryIntelligence:
         self.log_trace(f"Discovery Complete in {scan_time:.2f}s. Indexed {len(raw_inventory)} devices.")
         return tree
 
+    DEFAULT_IGNORED_VIRTUAL_DEVICES = frozenset({
+        "Microsoft RemoteFX Synth3D VSP Driver",
+    })
+
     def get_diagnostics(self) -> dict[str, Any]:
         """Provides a high-level health report of sensory hardware."""
         report = {
@@ -192,6 +196,9 @@ class SensoryIntelligence:
         }
 
         for dev in self.inventory:
+            if dev["name"] in self.DEFAULT_IGNORED_VIRTUAL_DEVICES:
+                continue
+
             # Detect LibUSB/UVC conflicts (e.g. Orbit) - Only if device is ACTIVE
             if "Orbit" in dev["name"] and "libusb" in str(dev["service"]).lower() and dev["status"] == "OK":
                 report["status"] = "CONFLICT"

@@ -190,6 +190,7 @@ class OrbCloudVision:
         self.visual_buffer = deque(maxlen=30)
         self._buffer_thread = None
         self._stop_buffer = threading.Event()
+        self._is_running: bool = False
 
         # Detection logic (Refined Haar with Temporal Confirmation)
         cascade_path = cv2.data.haarcascades + 'haarcascade_frontalface_default.xml'

@@ -1,13 +1,16 @@
-import time
 import asyncio
+import contextlib
+import time
 from typing import Any
+
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
-from pydantic import BaseModel
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+
 from src.interfaces import api_state
-from src.orchestrator.system_logger import log_event
-from src.orchestrator.sensory_intelligence import sensory_intel
 from src.orchestrator.kinect_fusion_adapter import KinectFusionAdapter
+from src.orchestrator.sensory_intelligence import sensory_intel
+from src.orchestrator.system_logger import log_event
 
 try:
     import cv2
@@ -18,8 +21,8 @@ import numpy as np
 # Import face recognition modules
 try:
     from src.orchestrator.emotion_analyzer import get_emotion_analyzer
-    from src.orchestrator.face_database import FaceIdentity, get_face_database
-    from src.orchestrator.face_recognition_engine import RecognitionResult, get_face_engine
+    from src.orchestrator.face_database import get_face_database
+    from src.orchestrator.face_recognition_engine import get_face_engine
     from src.orchestrator.liveness_detector import get_liveness_detector
     FACE_REC_MODULES_AVAILABLE = True
 except ImportError as e:
@@ -62,6 +65,7 @@ _capture_operation_lock = asyncio.Lock()
 _capture_status = {
     "status": "stopped",
     "active": False,
+    "operator_stopped": False,
     "detail": "Capture has not been started.",
 }
 _capture_vision = None
@@ -114,6 +118,7 @@ async def set_capture_state(request: CaptureControl):
                 _capture_status = {
                     "status": "error",
                     "active": False,
+                    "operator_stopped": False,
                     "detail": "Vision layer is not initialized.",
                 }
                 return _capture_snapshot()
@@ -123,6 +128,7 @@ async def set_capture_state(request: CaptureControl):
             _capture_status = {
                 "status": "starting",
                 "active": False,
+                "operator_stopped": False,
                 "detail": "Opening configured camera devices.",
             }
             _capture_vision = vision
@@ -150,6 +156,7 @@ async def set_capture_state(request: CaptureControl):
                     _capture_status = {
                         "status": "error",
                         "active": False,
+                        "operator_stopped": False,
                         "detail": "Capture could not start: no camera capabilities are available.",
                     }
                     _capture_vision = None
@@ -158,20 +165,20 @@ async def set_capture_state(request: CaptureControl):
                 _capture_status = {
                     "status": "active",
                     "active": True,
+                    "operator_stopped": False,
                     "detail": f"Capture active for {len(caps)} configured camera device(s).",
                 }
                 triad.vision_active = True
                 return _capture_snapshot()
             except Exception as e:
                 if callable(getattr(vision, "close", None)):
-                    try:
+                    with contextlib.suppress(Exception):
                         await asyncio.to_thread(vision.close)
-                    except Exception:
-                        pass
                 _clear_capture_state(vision)
                 _capture_status = {
                     "status": "error",
                     "active": False,
+                    "operator_stopped": False,
                     "detail": f"Capture failed to start: {e}",
                 }
                 _capture_vision = None
@@ -184,6 +191,7 @@ async def set_capture_state(request: CaptureControl):
             _capture_status = {
                 "status": "stopped",
                 "active": False,
+                "operator_stopped": True,
                 "detail": "Capture is stopped.",
             }
             return _capture_snapshot()
@@ -191,6 +199,7 @@ async def set_capture_state(request: CaptureControl):
         _capture_status = {
             "status": "starting",
             "active": False,
+            "operator_stopped": True,
             "detail": "Stopping and releasing camera devices.",
         }
         try:
@@ -200,6 +209,7 @@ async def set_capture_state(request: CaptureControl):
             _capture_status = {
                 "status": "stopped",
                 "active": False,
+                "operator_stopped": True,
                 "detail": "Capture stopped; camera resources and cached frames were released.",
             }
             _capture_vision = None
@@ -208,6 +218,7 @@ async def set_capture_state(request: CaptureControl):
             _capture_status = {
                 "status": "error",
                 "active": False,
+                "operator_stopped": True,
                 "detail": f"Capture stop failed: {e}",
             }
         return _capture_snapshot()
@@ -454,12 +465,13 @@ async def set_kinect_parameters(params: KinectParameterUpdate):
 async def trace_vision_signal():
     """Debug Endpoint: Traces the camera signal path to find breaks."""
     triad = api_state.triad_instance
+    buf_thread = getattr(triad.vision, "_buffer_thread", None) if triad and triad.vision else None
     trace = {
         "1_server_status": "ONLINE",
         "2_triad_instance": triad is not None,
         "3_vision_layer_instantiated": triad.vision is not None if triad else False,
-        "4_vision_is_running": triad.vision._is_running if triad and triad.vision else False,
-        "5_buffer_thread_alive": triad.vision._buffer_thread.is_alive() if triad and triad.vision else False,
+        "4_vision_is_running": bool(getattr(triad.vision, "_is_running", False)) if triad and triad.vision else False,
+        "5_buffer_thread_alive": bool(buf_thread and buf_thread.is_alive()),
         "6_active_caps": list(triad.vision.caps.keys()) if triad and triad.vision else [],
         "7_latest_buffer_timestamp": triad.vision.visual_buffer[-1]['timestamp'] if triad and triad.vision and triad.vision.visual_buffer else "EMPTY",
         "8_frames_in_buffer": list(triad.vision._frames.keys()) if triad and triad.vision else [],
@@ -775,7 +787,7 @@ async def set_tracking_status(request_data: dict):
     triad = api_state.triad_instance
     if not triad or not triad.vision:
         return {"status": "ERROR", "detail": "Vision layer not ready"}
-        
+
     enabled = request_data.get("enabled", triad.vision.tracking_enabled)
     zoom = request_data.get("zoom", triad.vision.zoom_enabled)
     triad.vision.tracking_enabled = enabled

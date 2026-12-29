@@ -23,13 +23,18 @@ function runtimeError(error) {
 }
 
 function CaptureControls({ state, busy, onToggle, unavailable }) {
+    const wasOperatorStopped = Boolean(state?.operator_stopped) || (typeof state?.detail === 'string' && state.detail.startsWith('Capture stopped;'));
+    const statusLabel = (!state.active && !wasOperatorStopped && state.status === 'stopped') ? 'standby' : state.status;
+    const detailLabel = (!state.active && !wasOperatorStopped && state.detail === 'Capture has not been started.')
+        ? 'Ready (click Start camera capture to stream)'
+        : state.detail;
     return (
         <div className="flex items-center gap-3 px-4 py-2 text-xs">
             <button onClick={onToggle} disabled={busy || unavailable}
                 className="px-3 py-2 rounded border border-accent-cyan text-accent-cyan disabled:opacity-50">
                 {busy ? 'Updating capture...' : state.active ? 'Stop camera capture' : 'Start camera capture'}
             </button>
-            <span role="status">Capture: {state.status}{state.detail ? ` — ${state.detail}` : ''}</span>
+            <span role="status">Capture: {statusLabel}{detailLabel ? ` — ${detailLabel}` : ''}</span>
             <span>Microphone listening is controlled separately.</span>
         </div>
     );
@@ -1884,12 +1889,68 @@ const SystemStatusOverlay = memo(({ isOpen, onClose, statusData, onRefresh, tele
         }
     };
 
-    // Live Telemetry Section
-    const liveStats = telemetry ? [
+    // Live Telemetry Section (includes physical GPU VRAM right next to RAM Usage)
+    const vramPercent = telemetry?.system?.vram_percent ?? statusData?.vram?.vram_percent ?? statusData?.components?.intelligence?.vram_percent ?? 0;
+    const vramUsedGb = telemetry?.system?.vram_used_gb ?? statusData?.vram?.vram_used_gb ?? statusData?.components?.intelligence?.vram_allocated_gb ?? 0;
+    const vramTotalGb = telemetry?.system?.vram_total_gb ?? statusData?.vram?.vram_total_gb ?? 0;
+    const vramDisplay = vramTotalGb > 0
+        ? `${Number(vramPercent).toFixed(0)}% (${Number(vramUsedGb).toFixed(1)}/${Number(vramTotalGb).toFixed(0)}G)`
+        : `${Number(vramPercent).toFixed(0)}%`;
+
+    const hasTelemetryBar = Boolean(telemetry || statusData?.vram);
+    const liveStats = hasTelemetryBar ? [
         { label: "CPU Usage", value: `${telemetry?.system?.cpu_percent || 0}%`, color: (telemetry?.system?.cpu_percent || 0) > 80 ? "text-accent-danger" : "text-lime-400" },
         { label: "RAM Usage", value: `${telemetry?.system?.ram_percent || 0}%`, color: "text-accent-cyan" },
-        { label: "Vision FPS", value: `${(telemetry?.vision?.fps || 0).toFixed(1)}`, color: "text-accent-indigo" },
+        { label: "VRAM Usage", value: vramDisplay, color: vramPercent > 90 ? "text-accent-danger" : vramPercent > 75 ? "text-accent-warning" : "text-emerald-400" },
+        { label: "Vision FPS", value: `${(telemetry?.vision?.fps || 0).toFixed(1)}`, color: "text-accent-cyan" },
     ] : [];
+
+    const visionComp = statusData?.components?.vision || {};
+    const detectedCameras = visionComp.cameras_detected || 0;
+    const activeCameras = visionComp.active_cameras || 0;
+    const kinectDetected = Boolean(visionComp.kinect_detected);
+    const visionHealth = visionComp.health || 'UNKNOWN';
+    const wasOperatorStopped = Boolean(captureState?.operator_stopped) || (typeof captureState?.detail === 'string' && captureState.detail.startsWith('Capture stopped;'));
+
+    let visionCheckStatus = 'LOADING';
+    let visionCheckValue = 'Checking...';
+    let visionCheckFix = 'Ensure cameras are connected and not in use by other apps';
+    if (captureState.active) {
+        visionCheckStatus = visionHealth === 'HEALTHY' ? 'PASS' : visionHealth === 'DEGRADED' ? 'WARN' : 'FAIL';
+        visionCheckValue = visionHealth === 'HEALTHY' ? 'ACTIVE (HEALTHY)' : visionHealth;
+        if (visionHealth === 'DEGRADED') {
+            visionCheckFix = 'Hardware advisories detected - review advisories below.';
+        }
+    } else if (wasOperatorStopped) {
+        visionCheckStatus = 'WARN';
+        visionCheckValue = 'Stopped by operator';
+        visionCheckFix = 'Click Start camera capture above whenever you want to resume streaming.';
+    } else if (detectedCameras >= 1 && visionHealth !== 'ERROR') {
+        visionCheckStatus = visionHealth === 'DEGRADED' ? 'WARN' : 'PASS';
+        visionCheckValue = 'READY (STANDBY)';
+        visionCheckFix = 'Click Start camera capture above when you want live video streaming.';
+    } else if (visionHealth === 'ERROR') {
+        visionCheckStatus = 'FAIL';
+        visionCheckValue = 'ERROR';
+        visionCheckFix = 'Vision subsystem reported an initialization error.';
+    } else {
+        visionCheckStatus = 'WARN';
+        visionCheckValue = 'STANDBY (NO SENSOR)';
+        visionCheckFix = 'Verify Kinect AC power + USB connection and click Force Sync Hardware.';
+    }
+
+    const cameraCheckStatus = statusData?.connection_error
+        ? 'FAIL'
+        : detectedCameras >= 1
+            ? 'PASS'
+            : 'WARN';
+    const cameraCheckValue = statusData?.connection_error
+        ? 'Unknown (runtime inaccessible)'
+        : captureState.active
+            ? `${activeCameras || detectedCameras} active`
+            : detectedCameras >= 1
+                ? (kinectDetected ? `${detectedCameras} ready (Xbox 360 Kinect v1)` : `${detectedCameras} camera(s) ready`)
+                : '0 camera(s)';
 
     // Comprehensive System Checks
     const auditChecks = [
@@ -1904,19 +1965,16 @@ const SystemStatusOverlay = memo(({ isOpen, onClose, statusData, onRefresh, tele
         {
             id: 'vision',
             label: 'Vision Subsystem',
-            status: !captureState.active ? 'WARN' : statusData?.components?.vision?.health === 'HEALTHY' ? 'PASS' :
-                statusData?.components?.vision?.health === 'DEGRADED' ? 'WARN' : 'FAIL',
-            value: !captureState.active ? 'Capture stopped by operator' : statusData?.components?.vision?.health || 'UNKNOWN',
-            fix: statusData?.components?.vision?.health === 'DEGRADED'
-                ? 'Hardware conflicts detected - check USB connections or reinstall camera drivers'
-                : 'Ensure cameras are connected and not in use by other apps'
+            status: visionCheckStatus,
+            value: visionCheckValue,
+            fix: visionCheckFix
         },
         {
             id: 'cameras',
             label: 'Camera Detection',
-            status: !captureState.active ? 'WARN' : (statusData?.components?.vision?.cameras_detected || 0) >= 1 ? 'PASS' : 'FAIL',
-            value: statusData?.connection_error ? 'Unknown (runtime inaccessible)' : `${statusData?.components?.vision?.cameras_detected || 0} camera(s)`,
-            fix: 'Start capture explicitly, then select an SDK or browser camera in Configuration.'
+            status: cameraCheckStatus,
+            value: cameraCheckValue,
+            fix: 'Verify Kinect AC power + USB connection and click Force Sync Hardware.'
         },
         {
             id: 'intelligence',
@@ -2064,7 +2122,7 @@ const SystemStatusOverlay = memo(({ isOpen, onClose, statusData, onRefresh, tele
                 </div>
 
                 {/* Live Telemetry Bar */}
-                {telemetry && (
+                {hasTelemetryBar && (
                     <div className="flex items-center justify-around bg-ic-bg/80 p-3 border-b border-accent-cyan/30 font-mono text-sm">
                         {liveStats.map((stat, i) => (
                             <div key={i} className="flex flex-col items-center">
@@ -2149,9 +2207,11 @@ const SystemStatusOverlay = memo(({ isOpen, onClose, statusData, onRefresh, tele
                         <h3 className="text-xs font-bold text-txt-secondary uppercase tracking-wider border-l-2 border-accent-cyan pl-3">Vision & Optics</h3>
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                             <div className="bg-ic-surface/40 p-3 rounded-lg border border-ic-border flex items-center justify-between">
-                                <span className="text-sm text-txt-primary">Active Cameras</span>
+                                <span className="text-sm text-txt-primary">{captureState.active ? 'Active Cameras' : 'Detected Sensors (Standby)'}</span>
                                 <div className="flex items-center gap-2">
-                                    <span className="text-accent-cyan font-mono font-bold">{statusData?.components?.vision?.cameras_detected || 0}</span>
+                                    <span className="text-accent-cyan font-mono font-bold">
+                                        {captureState.active ? (activeCameras || detectedCameras) : detectedCameras}
+                                    </span>
                                     <Camera className="w-4 h-4 text-txt-secondary" />
                                 </div>
                             </div>
@@ -2786,12 +2846,17 @@ function App() {
         return () => clearInterval(interval);
     }, []);
 
-    // Polling for Telemetry
+    // Polling for Telemetry (merge fused tracking payload without clobbering WebSocket system CPU/RAM/VRAM metrics)
     useEffect(() => {
         const fetchTelemetry = async () => {
             try {
                 const res = await axios.get(`${API_BASE}/v1/vision/telemetry`);
-                setTelemetry(res.data);
+                setTelemetry(prev => prev ? {
+                    ...prev,
+                    ...res.data,
+                    system: prev.system || res.data?.system,
+                    vision: { ...(prev.vision || {}), ...(res.data?.vision || {}) },
+                } : res.data);
             } catch (e) {
                 console.error("Failed to fetch telemetry:", e);
             }
@@ -2804,8 +2869,7 @@ function App() {
     // Polling for System Status
     const fetchSystemStatus = async (forceRefresh = false) => {
         try {
-            const refreshHardware = forceRefresh && captureState.active;
-            const res = await axios.get(`${API_BASE}/v1/system/status${refreshHardware ? '?refresh=true' : ''}`);
+            const res = await axios.get(`${API_BASE}/v1/system/status${forceRefresh ? '?refresh=true' : ''}`);
             setSystemStatus(res.data);
             setConnectionError(null);
             if (res.data.loading_phase === 'READY' && !runtimeReadyRef.current) {
@@ -2815,7 +2879,7 @@ function App() {
             }
 
             // If we just finished a refresh, sync the device lists too
-            if (refreshHardware) {
+            if (forceRefresh) {
                 refreshDevices();
             }
         } catch (e) {

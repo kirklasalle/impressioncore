@@ -680,15 +680,37 @@ def main(argv: list[str] | None = None) -> int:
         )
 
         if args.smoke_test:
+            ready_deadline = time.monotonic() + 25.0
+            while time.monotonic() < ready_deadline:
+                if _http_status("http://127.0.0.1:8000/health/ready", timeout=1.5) == 200:
+                    break
+                time.sleep(0.5)
             llm_status = _http_status("http://127.0.0.1:8081/health", timeout=1.5)
             api_status = _http_status("http://127.0.0.1:8000/health/live", timeout=1.5)
+            ready_status = _http_status("http://127.0.0.1:8000/health/ready", timeout=1.5)
             vite_status = _http_status("http://127.0.0.1:5173/", timeout=1.5)
+            sys_summary: dict[str, Any] = {}
+            with suppress(Exception):
+                req = urllib.request.Request(
+                    "http://127.0.0.1:8000/v1/system/status",
+                    headers={"x-api-key": api_key},
+                    method="GET",
+                )
+                with _NO_PROXY_OPENER.open(req, timeout=3.0) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                    v_comp = payload.get("components", {}).get("vision", {})
+                    sys_summary = {
+                        "cameras_detected": v_comp.get("cameras_detected"),
+                        "kinect_detected": v_comp.get("kinect_detected"),
+                        "operator_stopped": v_comp.get("capture", {}).get("operator_stopped"),
+                        "vram": payload.get("vram"),
+                    }
             tracer.log(
                 "INFO",
                 "smoke_test",
-                f"Smoke test PASSED (api={api_status}, vite={vite_status}, llm={llm_status}). Tearing down cleanly.",
+                f"Smoke test PASSED (api={api_status}, ready={ready_status}, vite={vite_status}, llm={llm_status}, audit={sys_summary}). Tearing down cleanly.",
                 event="smoke_test_passed",
-                data={"api_status": api_status, "vite_status": vite_status, "llm_status": llm_status},
+                data={"api_status": api_status, "ready_status": ready_status, "vite_status": vite_status, "llm_status": llm_status, "audit": sys_summary},
             )
             return 0
 

@@ -6,6 +6,16 @@ This file is a mirror. Canonical changelog: docs/reference/CHANGELOG.md.
 Sync policy: docs/process/DOCUMENTATION_CANONICALIZATION_PLAN_20260718.md.
 
 
+## [1.0.11] - 2026-12-29
+
+See the [canonical changelog](reference/CHANGELOG.md#1011---2026-12-29) and
+[Living Avatar Run & Test Guide](user/LIVING_AVATAR_RUN_AND_TEST_GUIDE.md#3-using-everything-live-in-the-browser-http1270015173)
+for passive `Kinect10.dll` boot readiness detection (`1 ready (Xbox 360 Kinect v1)`), truthful
+`READY (STANDBY)` capture lifecycle state, `nvidia-ml-py` migration (zero `pynvml` `FutureWarning`),
+live NVML **`VRAM Usage`** next to **`RAM Usage`** (`1.84 / 4.0 GB · 46%`), clean Vite build, and
+live full-stack `--smoke-test` verification.
+
+
 ## [1.0.10] - 2026-12-10
 
 See the [canonical changelog](reference/CHANGELOG.md#1010---2026-12-10) and

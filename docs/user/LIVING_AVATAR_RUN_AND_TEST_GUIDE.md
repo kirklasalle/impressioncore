@@ -71,8 +71,8 @@ Then open **`http://127.0.0.1:5173/`** in Chrome or Edge.
 ## 3. Using Everything Live in the Browser (`http://127.0.0.1:5173/`)
 
 1. **Enable Kinect / Camera (Explicit Consent):**
-   - Click **Start camera capture** in the top header bar.
-   - Opens your Xbox 360 Kinect v1 (`Full C+D+S+A`: `640x480` color, `320x240` depth, 20-joint skeleton, and `INuiAudioBeam` + DMO AEC 4-mic array), or falls back seamlessly to any standard UVC webcam.
+   - On initial boot, **ORBOS System Readiness Audit** passively detects your connected Xbox 360 Kinect v1 (`Kinect10.dll` `NuiGetSensorCount`, zero stream capture) so **Vision Subsystem** shows `READY (STANDBY)` (`PASS`), **Camera Detection** shows `1 ready (Xbox 360 Kinect v1)` (`PASS`), and live physical **VRAM Usage** (`~46% · 1.8/4G` via `nvidia-ml-py`) is displayed right next to **RAM Usage** at the top of the audit panel.
+   - Click **INITIALIZE SYSTEM** (or **Start camera capture**) whenever you want to open live streaming (`Full C+D+S+A`: `640x480` color, `320x240` depth, 20-joint skeleton, and `INuiAudioBeam` + DMO AEC 4-mic array), or fall back seamlessly to any standard UVC webcam.
 2. **Dual-Mode Living Avatar (Right Sidebar):**
    - Click **Activate Living Avatar** (defaults to `Living Avatar (3D / Photoreal)`).
    - Switch anytime between:

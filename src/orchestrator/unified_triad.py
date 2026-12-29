@@ -942,10 +942,13 @@ class UnifiedBrainTriad(nn.Module):
         """Returns metadata about the active model and configuration."""
         import torch
         if getattr(self, "external_llm_mode", False):
+            from src.core.utils.gpu_vram_telemetry import get_system_vram_snapshot
+
             ready = self.loading_phase == "READY"
             phase = self.loading_phase
-            vram_alloc = torch.cuda.memory_allocated() / 1e9 if torch.cuda.is_available() else 0
-            vram_res = torch.cuda.memory_reserved() / 1e9 if torch.cuda.is_available() else 0
+            vram = get_system_vram_snapshot()
+            vram_alloc = vram["vram_used_gb"]
+            vram_res = vram["vram_total_gb"]
             agents = {
                 "left_hemisphere": {"role": "Logic/Analysis", "model": "External CUDA (llama-server)", "status": "ACTIVE" if ready else phase},
                 "right_hemisphere": {"role": "Creative/Visual", "model": "External CUDA (llama-server)", "status": "ACTIVE" if ready else phase},
@@ -954,10 +957,11 @@ class UnifiedBrainTriad(nn.Module):
             return {
                 "model_name": f"{self.external_llm_model} (external llama-server)",
                 "quantization": "GGUF-Q4_K_M",
-                "device": str(self.device) + (f" ({torch.cuda.get_device_name(0)})" if torch.cuda.is_available() else ""),
+                "device": str(self.device) + (f" ({vram['gpu_name'] or torch.cuda.get_device_name(0)})" if torch.cuda.is_available() else ""),
                 "simultaneous_load": False,
                 "vram_allocated_gb": vram_alloc,
                 "vram_reserved_gb": vram_res,
+                "vram_percent": vram["vram_percent"],
                 "agents": agents,
                 "temperatures": {"left": 0.7, "right": 0.95, "colossus": 0.5},
                 "status": "NOMINAL" if ready else "UNAVAILABLE",
