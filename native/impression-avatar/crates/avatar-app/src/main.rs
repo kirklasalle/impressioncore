@@ -1,18 +1,89 @@
-//! ImpressionCore Standalone Native Living Avatar & Official Virtual ID Engine
-//! Milestone 1 Spine: Zero-Python C++20 Kinect Bridge v3 FFI + Win32 Job Containment
-//! + 60 Hz TrueGaze/ARKit-52 Rig + Local G:\ Scratch & Runtime Asset Readiness.
+//! ImpressionCore Standalone Native Living Avatar & Official Virtual ID Engine (v0.2.0)
+//! - Hardware-accelerated 60 FPS `wgpu` Dual-Avatar Renderer (Mode A `.glb`/`.vrm` 3D Twin +
+//!   Mode B Multi-Angle UV-Textured Official Virtual ID Likeness Mesh, `0 MiB` diffusion VRAM)
+//! - Universal Sensor Bus: Xbox 360 Kinect v1 RGB-D + 4-Mic Hardware-AEC AND Any UVC RGB Camera
+//! - Native CPU `onnxruntime.dll` FFI: 512-D ArcFace + 256-D WeSpeaker + Windows DPAPI Sealing
+//! - One-Key (`F11`) Toggle between Desktop Studio Window and Borderless DWM Transparent Companion
 
 use std::env;
+use std::ffi::c_void;
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use impression_avatar_core::{
-    AvatarRenderMode, CognitiveGazeState, TrueGazeSolver, WindowDisplayMode,
+    ArkIt52Weights, AvatarRenderMode, CognitiveGazeState, GazeKinematicsStep, TrueGazeSolver,
+    WindowDisplayMode,
 };
-use impression_kinect_ffi::{
-    CanonicalSensorFrame, KinectBridgeV3, SimulatedSensorProvider, UniversalSensorProvider,
-    Win32KillOnCloseJob,
+use impression_avatar_renderer::DualAvatarRenderer;
+use impression_kinect_ffi::{CanonicalSensorFrame, KinectBridgeV3, Win32KillOnCloseJob};
+use impression_media_onnx::{
+    cosine_similarity, dpapi_protect, dpapi_unprotect, NativeBiometricEngine, SensorSelection,
+    UnifiedSensorBus,
 };
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{Key, NamedKey};
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use winit::window::{Window, WindowId, WindowLevel};
+
+#[repr(C)]
+struct DwmMargins {
+    cx_left_width: i32,
+    cx_right_width: i32,
+    cy_top_height: i32,
+    cy_bottom_height: i32,
+}
+
+#[cfg(windows)]
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmExtendFrameIntoClientArea(hwnd: *mut c_void, p_mar_inset: *const DwmMargins) -> i32;
+}
+
+fn apply_win32_dwm_overlay_glass(window: &Window, transparent_overlay: bool) {
+    #[cfg(windows)]
+    if let Ok(handle) = window.window_handle() {
+        if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+            let hwnd = win32.hwnd.get() as *mut c_void;
+            let margins = if transparent_overlay {
+                DwmMargins {
+                    cx_left_width: -1,
+                    cx_right_width: -1,
+                    cy_top_height: -1,
+                    cy_bottom_height: -1,
+                }
+            } else {
+                DwmMargins {
+                    cx_left_width: 0,
+                    cx_right_width: 0,
+                    cy_top_height: 0,
+                    cy_bottom_height: 0,
+                }
+            };
+            unsafe {
+                let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+            }
+        }
+    }
+}
+
+fn configure_sovereign_theme(ctx: &egui::Context) {
+    // Strictly Cyan / Emerald / Amber / Obsidian-Slate HUD palette (Workspace Purple Ban honored)
+    let mut visuals = egui::Visuals::dark();
+    visuals.window_fill = egui::Color32::from_rgba_unmultiplied(10, 17, 28, 238);
+    visuals.panel_fill = egui::Color32::from_rgba_unmultiplied(10, 17, 28, 236);
+    visuals.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(15, 25, 40);
+    visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(18, 34, 52);
+    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(14, 78, 98);
+    visuals.widgets.active.bg_fill = egui::Color32::from_rgb(8, 126, 152);
+    visuals.selection.bg_fill = egui::Color32::from_rgb(6, 148, 162);
+    visuals.hyperlink_color = egui::Color32::from_rgb(56, 189, 248);
+    ctx.set_visuals(visuals);
+}
 
 fn resolve_repo_root() -> PathBuf {
     if let Ok(explicit) = env::var("IMPRESSIONCORE_PROJECT_ROOT") {
@@ -23,13 +94,846 @@ fn resolve_repo_root() -> PathBuf {
     }
     if let Ok(exe) = env::current_exe() {
         for ancestor in exe.ancestors() {
-            if ancestor.join("bin").join("kinect_bridge_enhanced.dll").is_file() {
+            if ancestor.join("bin").join("kinect_bridge_enhanced.dll").is_file()
+                || ancestor.join("bin").join("ic_media_ort_bridge.dll").is_file()
+            {
                 return ancestor.to_path_buf();
             }
         }
     }
     PathBuf::from(r"d:\Projects\impressioncore")
 }
+
+fn discover_avatar_glb_files(repo_root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for folder in [
+        repo_root.join("static").join("avatars"),
+        repo_root.join("static").join("avatar_meshes"),
+        repo_root.join("models").join("avatars"),
+    ] {
+        if let Ok(entries) = fs::read_dir(folder) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                    if ext.eq_ignore_ascii_case("glb") || ext.eq_ignore_ascii_case("vrm") {
+                        found.push(p);
+                    }
+                }
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+// ============================================================================
+// INTERACTIVE GPU WINDOW STATE (`wgpu` + `egui` + `winit`)
+// ============================================================================
+
+struct GpuWindowContext {
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    adapter_label: String,
+    egui_ctx: egui::Context,
+    egui_state: egui_winit::State,
+    egui_renderer: egui_wgpu::Renderer,
+    avatar_renderer: DualAvatarRenderer,
+}
+
+struct LivingAvatarApp {
+    repo_root: PathBuf,
+    _job_guard: Win32KillOnCloseJob,
+    sensor_bus: UnifiedSensorBus,
+    biometrics: Option<NativeBiometricEngine>,
+    enrolled_face_sealed: Option<Vec<u8>>,
+    last_bio_status: String,
+    available_glbs: Vec<PathBuf>,
+    gpu: Option<GpuWindowContext>,
+
+    window_mode: WindowDisplayMode,
+    avatar_mode: AvatarRenderMode,
+    cognitive_state: CognitiveGazeState,
+    true_gaze: TrueGazeSolver,
+    last_frame_instant: Instant,
+    fps_ema: f32,
+    latest_sensor: CanonicalSensorFrame,
+    manual_viseme: &'static str,
+    manual_viseme_weight: f32,
+    status_banner: String,
+}
+
+impl LivingAvatarApp {
+    fn new(repo_root: PathBuf, initial_window_mode: WindowDisplayMode) -> Result<Self, String> {
+        let job_guard = Win32KillOnCloseJob::new()?;
+        let sensor_bus = UnifiedSensorBus::discover_passive(&repo_root);
+        let biometrics = sensor_bus
+            .media_bridge()
+            .and_then(|mb| NativeBiometricEngine::initialize(mb, &repo_root).ok());
+        let available_glbs = discover_avatar_glb_files(&repo_root);
+
+        let status_banner = format!(
+            "STANDBY READY — {} Kinect v1, {} UVC RGB cam(s), ONNX Biometrics: {}",
+            sensor_bus.kinect_count,
+            sensor_bus.uvc_cameras.len(),
+            if biometrics.is_some() { "ONLINE (0 MiB VRAM)" } else { "FALLBACK" }
+        );
+
+        let dummy_frame = CanonicalSensorFrame {
+            source: "simulated_standby",
+            timestamp_us: 0,
+            head_pitch_deg: 0.0,
+            head_yaw_deg: 0.0,
+            head_roll_deg: 0.0,
+            head_translation_m: [0.0, 0.0, 1.15],
+            blendshapes: ArkIt52Weights::default(),
+            face_tracked: false,
+            skeleton_tracked: false,
+            depth_liveness_rms_mm: 0.0,
+            audio_doa_deg: None,
+            audio_confidence: 0.0,
+            audio_aec_mode: 0,
+        };
+
+        Ok(Self {
+            repo_root,
+            _job_guard: job_guard,
+            sensor_bus,
+            biometrics,
+            enrolled_face_sealed: None,
+            last_bio_status: "No active session biometric check run yet.".to_string(),
+            available_glbs,
+            gpu: None,
+            window_mode: initial_window_mode,
+            avatar_mode: AvatarRenderMode::Twin3DVrm,
+            cognitive_state: CognitiveGazeState::Attentive,
+            true_gaze: TrueGazeSolver::new(),
+            last_frame_instant: Instant::now(),
+            fps_ema: 60.0,
+            latest_sensor: dummy_frame,
+            manual_viseme: "sil",
+            manual_viseme_weight: 0.85,
+            status_banner,
+        })
+    }
+
+    fn toggle_window_mode(&mut self) {
+        self.window_mode = self.window_mode.toggle();
+        if let Some(gpu) = &self.gpu {
+            let is_overlay = matches!(
+                self.window_mode,
+                WindowDisplayMode::TransparentCompanionOverlay
+            );
+            gpu.window.set_decorations(!is_overlay);
+            gpu.window.set_window_level(if is_overlay {
+                WindowLevel::AlwaysOnTop
+            } else {
+                WindowLevel::Normal
+            });
+            apply_win32_dwm_overlay_glass(&gpu.window, is_overlay);
+        }
+    }
+
+    fn capture_uv_likeness(&mut self) {
+        let Some(gpu) = &mut self.gpu else {
+            return;
+        };
+        if let Some((w, h, ref bgra)) = self.sensor_bus.latest_rgb_frame {
+            match gpu.avatar_renderer.upload_likeness_bgra(
+                &gpu.queue,
+                bgra,
+                w,
+                h,
+                self.sensor_bus.latest_face_bbox,
+            ) {
+                Ok(()) => {
+                    self.avatar_mode = AvatarRenderMode::PhotorealUvLikeness;
+                    self.status_banner =
+                        format!("Captured {w}x{h} portrait into GPU UV Likeness Mesh (0 MiB diffusion VRAM).");
+                }
+                Err(e) => self.status_banner = format!("UV capture failed: {e}"),
+            }
+        } else {
+            // Generate synthetic sovereign likeness portrait when in Standby so Mode B can be previewed anytime
+            let w = 256u32;
+            let h = 256u32;
+            let mut synth = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let idx = ((y * w + x) * 4) as usize;
+                    let dx = (x as f32 / w as f32) - 0.5;
+                    let dy = (y as f32 / h as f32) - 0.5;
+                    let glow = (1.0 - (dx * dx + dy * dy).sqrt() * 1.6).clamp(0.0, 1.0);
+                    synth[idx] = (118.0 * glow + 22.0) as u8;     // B
+                    synth[idx + 1] = (158.0 * glow + 32.0) as u8; // G
+                    synth[idx + 2] = (196.0 * glow + 36.0) as u8; // R
+                    synth[idx + 3] = 255;
+                }
+            }
+            let _ = gpu
+                .avatar_renderer
+                .upload_likeness_bgra(&gpu.queue, &synth, w, h, None);
+            self.avatar_mode = AvatarRenderMode::PhotorealUvLikeness;
+            self.status_banner =
+                "Loaded calibration portrait into Mode B UV Likeness Mesh (start camera for live likeness)."
+                    .to_string();
+        }
+    }
+
+    fn run_native_biometric_seal_or_verify(&mut self) {
+        let Some(bio) = &self.biometrics else {
+            self.last_bio_status = "ONNX Biometric engine unavailable.".to_string();
+            return;
+        };
+
+        let (w, h, bgra, bbox) = if let Some((rw, rh, ref buf)) = self.sensor_bus.latest_rgb_frame {
+            (rw, rh, buf.clone(), self.sensor_bus.latest_face_bbox)
+        } else {
+            // Deterministic local test frame when sensor is in Standby
+            let sw = 160u32;
+            let sh = 160u32;
+            let mut buf = vec![40u8; (sw * sh * 4) as usize];
+            for y in 24..136 {
+                for x in 32..128 {
+                    let i = ((y * sw + x) * 4) as usize;
+                    buf[i] = 115;
+                    buf[i + 1] = 148;
+                    buf[i + 2] = 198;
+                    buf[i + 3] = 255;
+                }
+            }
+            (sw, sh, buf, Some([32, 24, 96, 112]))
+        };
+
+        match bio.encode_face_bgra_512d(&bgra, w, h, bbox) {
+            Ok(vec512) => {
+                if let Some(ref sealed) = self.enrolled_face_sealed {
+                    match dpapi_unprotect(sealed) {
+                        Ok(raw_bytes) if raw_bytes.len() == 512 * 4 => {
+                            let mut stored = [0.0f32; 512];
+                            for (i, &chunk) in raw_bytes.as_chunks::<4>().0.iter().enumerate() {
+                                stored[i] = f32::from_le_bytes(chunk);
+                            }
+                            let sim = cosine_similarity(&vec512, &stored);
+                            self.last_bio_status = format!(
+                                "DPAPI Unsealed + 512-D ArcFace Verified: cos={sim:.4} ({})",
+                                if sim >= 0.72 { "MATCH" } else { "MISMATCH" }
+                            );
+                        }
+                        _ => {
+                            self.last_bio_status = "DPAPI unseal error.".to_string();
+                        }
+                    }
+                } else {
+                    let mut raw_bytes = Vec::with_capacity(512 * 4);
+                    for f in vec512 {
+                        raw_bytes.extend_from_slice(&f.to_le_bytes());
+                    }
+                    match dpapi_protect(&raw_bytes) {
+                        Ok(sealed) => {
+                            self.enrolled_face_sealed = Some(sealed);
+                            self.last_bio_status =
+                                "Enrolled 512-D ArcFace template & sealed with Windows DPAPI (click again to Verify)."
+                                    .to_string();
+                        }
+                        Err(e) => self.last_bio_status = format!("DPAPI seal failed: {e}"),
+                    }
+                }
+            }
+            Err(e) => self.last_bio_status = format!("ArcFace ONNX error: {e}"),
+        }
+    }
+
+    fn draw_ui_and_collect_actions(&mut self, ctx: &egui::Context) {
+        if matches!(
+            self.window_mode,
+            WindowDisplayMode::TransparentCompanionOverlay
+        ) {
+            egui::Area::new(egui::Id::new("overlay_hud_pill"))
+                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, 12.0))
+                .show(ctx, |ui| {
+                    egui::Frame::NONE
+                        .fill(egui::Color32::from_rgba_unmultiplied(8, 18, 28, 195))
+                        .corner_radius(6.0)
+                        .inner_margin(egui::Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(16, 185, 129),
+                                    format!("{:.0} FPS", self.fps_ema),
+                                );
+                                if ui.small_button("Studio [F11]").clicked() {
+                                    self.toggle_window_mode();
+                                }
+                            });
+                        });
+                });
+            return;
+        }
+
+        let mut want_toggle_overlay = false;
+        let mut want_activate: Option<SensorSelection> = None;
+        let mut want_capture_uv = false;
+        let mut want_bio_check = false;
+        let mut want_load_glb: Option<PathBuf> = None;
+        let mut want_clear_glb = false;
+        let mut want_rescan_glbs = false;
+
+        egui::SidePanel::left("studio_control_dock")
+            .exact_width(335.0)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.add_space(4.0);
+                ui.heading(
+                    egui::RichText::new("IMPRESSIONCORE NATIVE AVATAR")
+                        .color(egui::Color32::from_rgb(34, 211, 238))
+                        .strong(),
+                );
+                ui.label(
+                    egui::RichText::new("Rust wgpu + C++20 Muscle · 0 Python Overhead")
+                        .size(11.0)
+                        .color(egui::Color32::from_rgb(148, 163, 184)),
+                );
+                ui.separator();
+
+                // 1. Live GPU & Frame Telemetry
+                if let Some(gpu) = &self.gpu {
+                    ui.label(
+                        egui::RichText::new(format!("GPU: {}", gpu.adapter_label))
+                            .monospace()
+                            .size(11.0)
+                            .color(egui::Color32::from_rgb(56, 189, 248)),
+                    );
+                }
+                ui.horizontal(|ui| {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(16, 185, 129),
+                        format!("FPS: {:.1}", self.fps_ema),
+                    );
+                    ui.separator();
+                    ui.label(format!("Sensor: {}", self.latest_sensor.source));
+                });
+                if ui
+                    .button("Switch to Transparent Desktop Companion [F11]")
+                    .clicked()
+                {
+                    want_toggle_overlay = true;
+                }
+
+                ui.separator();
+                ui.label(
+                    egui::RichText::new("1. UNIVERSAL SENSOR BUS (EXPLICIT CONSENT)")
+                        .strong()
+                        .color(egui::Color32::from_rgb(34, 211, 238)),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    let is_standby = matches!(
+                        self.sensor_bus.active_selection(),
+                        SensorSelection::StandbySimulated
+                    );
+                    if ui.selectable_label(is_standby, "Standby (OFF)").clicked() {
+                        want_activate = Some(SensorSelection::StandbySimulated);
+                    }
+                    if self.sensor_bus.kinect_count > 0 {
+                        let is_kinect = matches!(
+                            self.sensor_bus.active_selection(),
+                            SensorSelection::KinectV1(_)
+                        );
+                        if ui
+                            .selectable_label(is_kinect, "Xbox 360 Kinect v1")
+                            .clicked()
+                        {
+                            want_activate = Some(SensorSelection::KinectV1(0));
+                        }
+                    }
+                    for (idx, name) in &self.sensor_bus.uvc_cameras {
+                        let active_uvc = matches!(
+                            self.sensor_bus.active_selection(),
+                            SensorSelection::UvcRgbCamera { index, .. } if index == idx
+                        );
+                        if ui
+                            .selectable_label(active_uvc, format!("UVC #{idx}: {name}"))
+                            .clicked()
+                        {
+                            want_activate = Some(SensorSelection::UvcRgbCamera {
+                                index: *idx,
+                                name: name.clone(),
+                            });
+                        }
+                    }
+                });
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Pose Y:{:+.1}° P:{:+.1}° R:{:+.1}° | Depth:{:.1}mm | DOA:{}",
+                        self.latest_sensor.head_yaw_deg,
+                        self.latest_sensor.head_pitch_deg,
+                        self.latest_sensor.head_roll_deg,
+                        self.latest_sensor.depth_liveness_rms_mm,
+                        self.latest_sensor
+                            .audio_doa_deg
+                            .map(|d| format!("{d:+.1}° (AEC={})", self.latest_sensor.audio_aec_mode))
+                            .unwrap_or_else(|| "n/a".to_string())
+                    ))
+                    .monospace()
+                    .size(10.5),
+                );
+
+                ui.separator();
+                ui.label(
+                    egui::RichText::new("2. DUAL AVATAR REPRESENTATION (60 FPS)")
+                        .strong()
+                        .color(egui::Color32::from_rgb(16, 185, 129)),
+                );
+                ui.horizontal(|ui| {
+                    ui.selectable_value(
+                        &mut self.avatar_mode,
+                        AvatarRenderMode::Twin3DVrm,
+                        "Mode A: 3D Twin (.glb/.vrm)",
+                    );
+                    ui.selectable_value(
+                        &mut self.avatar_mode,
+                        AvatarRenderMode::PhotorealUvLikeness,
+                        "Mode B: UV Likeness",
+                    );
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Capture UV Likeness Portrait").clicked() {
+                        want_capture_uv = true;
+                    }
+                    if ui.small_button("Rescan .glb/.vrm").clicked() {
+                        want_rescan_glbs = true;
+                    }
+                    if let Some(gpu) = &self.gpu {
+                        if gpu.avatar_renderer.active_glb_name().is_some()
+                            && ui.button("Use Procedural 52-BS Rig").clicked()
+                        {
+                            want_clear_glb = true;
+                        }
+                    }
+                });
+                if !self.available_glbs.is_empty() {
+                    ui.label("Detected static/avatars (.glb/.vrm):");
+                    for p in &self.available_glbs {
+                        let fname = p
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        if ui.small_button(format!("Load {fname}")).clicked() {
+                            want_load_glb = Some(p.clone());
+                        }
+                    }
+                }
+
+                ui.separator();
+                ui.label(
+                    egui::RichText::new("3. TRUEGAZE (HCEP) & VISEME COARTICULATION")
+                        .strong()
+                        .color(egui::Color32::from_rgb(245, 158, 11)),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    for (state, label) in [
+                        (CognitiveGazeState::Attentive, "ATTENTIVE"),
+                        (CognitiveGazeState::Listening, "LISTENING"),
+                        (CognitiveGazeState::Thinking, "THINKING"),
+                        (CognitiveGazeState::Speaking, "SPEAKING"),
+                    ] {
+                        ui.selectable_value(&mut self.cognitive_state, state, label);
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Viseme:");
+                    for vis in ["sil", "AA", "E", "O", "MBP", "FV"] {
+                        ui.selectable_value(&mut self.manual_viseme, vis, vis);
+                    }
+                });
+
+                ui.separator();
+                ui.label(
+                    egui::RichText::new("4. OFFICIAL VIRTUAL ID (NATIVE ONNX + DPAPI)")
+                        .strong()
+                        .color(egui::Color32::from_rgb(34, 211, 238)),
+                );
+                let btn_text = if self.enrolled_face_sealed.is_none() {
+                    "Enroll & DPAPI-Seal 512-D Face (0 MiB VRAM)"
+                } else {
+                    "Verify Live 512-D Face vs DPAPI Template"
+                };
+                if ui.button(btn_text).clicked() {
+                    want_bio_check = true;
+                }
+                ui.label(
+                    egui::RichText::new(&self.last_bio_status)
+                        .monospace()
+                        .size(10.5)
+                        .color(egui::Color32::from_rgb(167, 243, 208)),
+                );
+
+                ui.separator();
+                ui.label(
+                    egui::RichText::new(&self.status_banner)
+                        .size(10.5)
+                        .color(egui::Color32::from_rgb(148, 163, 184)),
+                );
+            });
+
+        if want_toggle_overlay {
+            self.toggle_window_mode();
+        }
+        if let Some(sel) = want_activate {
+            match self.sensor_bus.activate(sel.clone()) {
+                Ok(()) => self.status_banner = format!("Active sensor switched to {sel:?}"),
+                Err(e) => self.status_banner = format!("Sensor activation error: {e}"),
+            }
+        }
+        if want_capture_uv {
+            self.capture_uv_likeness();
+        }
+        if want_bio_check {
+            self.run_native_biometric_seal_or_verify();
+        }
+        if want_rescan_glbs {
+            self.available_glbs = discover_avatar_glb_files(&self.repo_root);
+            self.status_banner = format!(
+                "Scanned static/avatars: {} .glb/.vrm file(s) found.",
+                self.available_glbs.len()
+            );
+        }
+        if want_clear_glb {
+            if let Some(gpu) = &mut self.gpu {
+                gpu.avatar_renderer.clear_custom_glb();
+            }
+        }
+        if let Some(path) = want_load_glb {
+            if let Some(gpu) = &mut self.gpu {
+                match gpu.avatar_renderer.load_custom_glb(&gpu.device, &path) {
+                    Ok(name) => {
+                        self.avatar_mode = AvatarRenderMode::Twin3DVrm;
+                        self.status_banner = format!("Loaded custom 3D mesh: {name}");
+                    }
+                    Err(e) => self.status_banner = format!("GLB/VRM load error: {e}"),
+                }
+            }
+        }
+    }
+
+    fn render_frame(&mut self) {
+        let now = Instant::now();
+        let dt = now
+            .duration_since(self.last_frame_instant)
+            .as_secs_f32()
+            .clamp(0.001, 0.1);
+        self.last_frame_instant = now;
+        let inst_fps = 1.0 / dt;
+        self.fps_ema = self.fps_ema * 0.92 + inst_fps * 0.08;
+
+        let mut sensor_frame = self.sensor_bus.poll_frame();
+        if self.manual_viseme != "sil" {
+            sensor_frame
+                .blendshapes
+                .overlay_viseme(self.manual_viseme, self.manual_viseme_weight);
+        }
+        let speaking =
+            self.manual_viseme != "sil" || self.cognitive_state == CognitiveGazeState::Speaking;
+        let gaze: GazeKinematicsStep = self.true_gaze.step(
+            dt,
+            sensor_frame.head_yaw_deg,
+            sensor_frame.head_pitch_deg,
+            0.0,
+            0.0,
+            self.cognitive_state,
+        );
+        self.latest_sensor = sensor_frame;
+
+        // First collect egui UI commands without holding an immutable borrow of self.gpu across mutations
+        let Some(gpu_exists) = self.gpu.as_ref().map(|g| Arc::clone(&g.window)) else {
+            return;
+        };
+        let raw_input = self
+            .gpu
+            .as_mut()
+            .unwrap()
+            .egui_state
+            .take_egui_input(&gpu_exists);
+        let egui_ctx = self.gpu.as_ref().unwrap().egui_ctx.clone();
+        let full_output = egui_ctx.run(raw_input, |ctx| {
+            self.draw_ui_and_collect_actions(ctx);
+        });
+
+        let Some(gpu) = &mut self.gpu else {
+            return;
+        };
+        gpu.egui_state
+            .handle_platform_output(&gpu.window, full_output.platform_output);
+
+        let surface_tex = match gpu.surface.get_current_texture() {
+            Ok(frame) => frame,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                gpu.surface.configure(&gpu.device, &gpu.config);
+                return;
+            }
+            Err(_) => return,
+        };
+        let view = surface_tex
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("living_avatar_frame_encoder"),
+            });
+
+        gpu.avatar_renderer.render_avatar_pass(
+            &gpu.device,
+            &gpu.queue,
+            &mut encoder,
+            &view,
+            self.window_mode,
+            self.avatar_mode,
+            self.latest_sensor.head_yaw_deg,
+            self.latest_sensor.head_pitch_deg,
+            self.latest_sensor.head_roll_deg,
+            &self.latest_sensor.blendshapes,
+            &gaze,
+            speaking,
+        );
+
+        let screen_descriptor = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [gpu.config.width.max(1), gpu.config.height.max(1)],
+            pixels_per_point: gpu.window.scale_factor() as f32,
+        };
+        let clipped_primitives = gpu
+            .egui_ctx
+            .tessellate(full_output.shapes, full_output.pixels_per_point);
+
+        for (id, delta) in &full_output.textures_delta.set {
+            gpu.egui_renderer
+                .update_texture(&gpu.device, &gpu.queue, *id, delta);
+        }
+        gpu.egui_renderer.update_buffers(
+            &gpu.device,
+            &gpu.queue,
+            &mut encoder,
+            &clipped_primitives,
+            &screen_descriptor,
+        );
+
+        {
+            let rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("egui_hud_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            let mut rpass_static = rpass.forget_lifetime();
+            gpu.egui_renderer
+                .render(&mut rpass_static, &clipped_primitives, &screen_descriptor);
+        }
+
+        for id in &full_output.textures_delta.free {
+            gpu.egui_renderer.free_texture(id);
+        }
+
+        gpu.queue.submit(std::iter::once(encoder.finish()));
+        surface_tex.present();
+        gpu.window.request_redraw();
+    }
+}
+
+impl ApplicationHandler for LivingAvatarApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.gpu.is_some() {
+            return;
+        }
+        let is_overlay = matches!(
+            self.window_mode,
+            WindowDisplayMode::TransparentCompanionOverlay
+        );
+        let attrs = Window::default_attributes()
+            .with_title("ImpressionCore Native Living Avatar Studio [F11: Companion Overlay]")
+            .with_inner_size(LogicalSize::new(1160.0, 740.0))
+            .with_transparent(true)
+            .with_decorations(!is_overlay);
+
+        let window = Arc::new(
+            event_loop
+                .create_window(attrs)
+                .expect("Failed to create Win32 Living Avatar window"),
+        );
+        if is_overlay {
+            window.set_window_level(WindowLevel::AlwaysOnTop);
+        }
+        apply_win32_dwm_overlay_glass(&window, is_overlay);
+
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN | wgpu::Backends::DX12,
+            ..Default::default()
+        });
+        let surface = instance
+            .create_surface(Arc::clone(&window))
+            .expect("Failed to create wgpu surface");
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+        }))
+        .expect("No compatible DirectX12/Vulkan GPU adapter found");
+
+        let info = adapter.get_info();
+        let adapter_label = format!("{} ({:?})", info.name, info.backend);
+
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("impression_avatar_gtx1050ti_device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default(),
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
+            },
+            None,
+        ))
+        .expect("Failed to initialize wgpu device");
+
+        let size = window.inner_size();
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(wgpu::TextureFormat::is_srgb)
+            .unwrap_or(caps.formats[0]);
+        let alpha_mode = caps
+            .alpha_modes
+            .iter()
+            .copied()
+            .find(|m| {
+                matches!(
+                    m,
+                    wgpu::CompositeAlphaMode::PreMultiplied
+                        | wgpu::CompositeAlphaMode::PostMultiplied
+                )
+            })
+            .unwrap_or(caps.alpha_modes[0]);
+
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode: wgpu::PresentMode::Fifo, // Locked 60 Hz hardware VSync
+            alpha_mode,
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(&device, &config);
+
+        let egui_ctx = egui::Context::default();
+        configure_sovereign_theme(&egui_ctx);
+        let egui_state = egui_winit::State::new(
+            egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            &window,
+            Some(window.scale_factor() as f32),
+            None,
+            None,
+        );
+        let egui_renderer = egui_wgpu::Renderer::new(&device, format, None, 1, false);
+        let mut avatar_renderer =
+            DualAvatarRenderer::new(&device, &queue, format, config.width, config.height);
+
+        if let Some(first_glb) = self.available_glbs.first() {
+            let _ = avatar_renderer.load_custom_glb(&device, first_glb);
+        }
+
+        self.gpu = Some(GpuWindowContext {
+            window,
+            surface,
+            device,
+            queue,
+            config,
+            adapter_label,
+            egui_ctx,
+            egui_state,
+            egui_renderer,
+            avatar_renderer,
+        });
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        let mut egui_consumed = false;
+        if let Some(gpu) = &mut self.gpu {
+            let resp = gpu.egui_state.on_window_event(&gpu.window, &event);
+            egui_consumed = resp.consumed;
+        }
+
+        match event {
+            WindowEvent::CloseRequested => {
+                self.sensor_bus.stop_to_standby();
+                event_loop.exit();
+            }
+            WindowEvent::Resized(new_size) => {
+                if new_size.width > 0 && new_size.height > 0 {
+                    if let Some(gpu) = &mut self.gpu {
+                        gpu.config.width = new_size.width;
+                        gpu.config.height = new_size.height;
+                        gpu.surface.configure(&gpu.device, &gpu.config);
+                        gpu.avatar_renderer
+                            .resize(&gpu.device, new_size.width, new_size.height);
+                    }
+                }
+            }
+            WindowEvent::KeyboardInput { event: key_ev, .. }
+                if key_ev.state == ElementState::Pressed && !key_ev.repeat =>
+            {
+                let toggle_requested = matches!(key_ev.logical_key, Key::Named(NamedKey::F11))
+                    || (matches!(key_ev.logical_key, Key::Named(NamedKey::Escape))
+                        && matches!(
+                            self.window_mode,
+                            WindowDisplayMode::TransparentCompanionOverlay
+                        ));
+                if toggle_requested {
+                    self.toggle_window_mode();
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } if !egui_consumed
+                && matches!(
+                    self.window_mode,
+                    WindowDisplayMode::TransparentCompanionOverlay
+                ) =>
+            {
+                if let Some(gpu) = &self.gpu {
+                    let _ = gpu.window.drag_window();
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                self.render_frame();
+            }
+            _ => {}
+        }
+    }
+}
+
+// ============================================================================
+// HEADLESS PROBE & LIVE GTX 1050 Ti OFFSCREEN GPU RENDER VERIFICATION
+// ============================================================================
 
 fn check_asset(label: &str, path: &Path) {
     let status = if path.is_file() || path.is_dir() {
@@ -40,60 +944,100 @@ fn check_asset(label: &str, path: &Path) {
     println!("  [{status:<7}] {label:<26} -> {}", path.display());
 }
 
-fn run_kinematics_benchmark() -> (f64, [f32; 3]) {
-    let mut gaze = TrueGazeSolver::new();
-    let start = Instant::now();
-    let mut last_vec = [0.0f32; 3];
-    for step_idx in 0..6_000 {
-        let t = (step_idx as f32) * (1.0 / 60.0);
-        let head_yaw = (t * 1.4).sin() * 14.0;
-        let head_pitch = (t * 0.9).cos() * 6.0;
-        let state = if step_idx % 240 < 60 {
-            CognitiveGazeState::Thinking
-        } else {
-            CognitiveGazeState::Attentive
-        };
-        let out = gaze.step(1.0 / 60.0, head_yaw, head_pitch, 0.0, 0.0, state);
-        last_vec = out.gaze_vector;
+fn run_headless_gpu_smoke() -> Result<(), String> {
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::VULKAN | wgpu::Backends::DX12,
+        ..Default::default()
+    });
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+    }))
+    .ok_or_else(|| "No Vulkan/DX12 GPU adapter available".to_string())?;
+
+    let info = adapter.get_info();
+    let (device, queue) = pollster::block_on(adapter.request_device(
+        &wgpu::DeviceDescriptor {
+            label: Some("headless_smoke_device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+        },
+        None,
+    ))
+    .map_err(|e| format!("request_device failed: {e}"))?;
+
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("offscreen_smoke_target"),
+        size: wgpu::Extent3d {
+            width: 640,
+            height: 480,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let renderer = DualAvatarRenderer::new(&device, &queue, format, 640, 480);
+    let mut gaze_solver = TrueGazeSolver::new();
+    let mut bs = ArkIt52Weights::default();
+    bs.overlay_viseme("AA", 0.85);
+    let gaze = gaze_solver.step(1.0 / 60.0, 8.0, -3.0, 0.0, 0.0, CognitiveGazeState::Speaking);
+
+    let t0 = Instant::now();
+    for mode in [
+        AvatarRenderMode::Twin3DVrm,
+        AvatarRenderMode::PhotorealUvLikeness,
+    ] {
+        for win_mode in [
+            WindowDisplayMode::DesktopStudio,
+            WindowDisplayMode::TransparentCompanionOverlay,
+        ] {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("smoke_enc"),
+            });
+            renderer.render_avatar_pass(
+                &device, &queue, &mut encoder, &view, win_mode, mode, 8.0, -3.0, 1.5, &bs, &gaze,
+                true,
+            );
+            queue.submit(std::iter::once(encoder.finish()));
+        }
     }
-    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-    (elapsed_ms, last_vec)
+    device.poll(wgpu::Maintain::Wait);
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "  [GPU-OK ] {} ({:?}) rendered 4 offscreen Dual-Avatar passes (Studio + Transparent Overlay) in {:.2} ms",
+        info.name, info.backend, elapsed_ms
+    );
+    Ok(())
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let probe_only = args.iter().any(|a| a == "--probe") || args.is_empty();
-    let poll_live_frames: usize = args
-        .windows(2)
-        .find(|w| w[0] == "--poll-live")
-        .and_then(|w| w[1].parse::<usize>().ok())
-        .unwrap_or(0);
-
-    let repo_root = resolve_repo_root();
+fn run_cli_probe(repo_root: &Path, poll_live_frames: usize, gpu_smoke: bool) -> Result<(), String> {
     let scratch_root = PathBuf::from(
         env::var("IMPRESSIONCORE_RUNTIME_ROOT")
             .unwrap_or_else(|_| r"G:\ImpressionCore_Runtime".to_string()),
     );
-
     println!("========================================================================");
-    println!(" ImpressionCore Native Living Avatar Engine v0.1.0 (Rust Spine + C++20)");
+    println!(" ImpressionCore Native Living Avatar Engine v0.2.0 (Milestones 1-3)");
     println!("========================================================================");
-    println!(
-        "  Modes Ready   : {:?} + {:?} | {:?} <-> {:?}",
-        AvatarRenderMode::Twin3DVrm,
-        AvatarRenderMode::PhotorealUvLikeness,
-        WindowDisplayMode::DesktopStudio,
-        WindowDisplayMode::DesktopStudio.toggle()
-    );
-
-    let _job_guard = Win32KillOnCloseJob::new()
-        .map_err(|e| format!("Win32 Job Object initialization failed: {e}"))?;
+    let _job = Win32KillOnCloseJob::new()?;
     println!("  [READY  ] Win32 Process Containment  -> JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE");
 
     check_asset("Runtime Scratch (G:\\)", &scratch_root);
     check_asset(
         "Kinect Bridge v3 DLL",
         &repo_root.join("bin").join("kinect_bridge_enhanced.dll"),
+    );
+    check_asset(
+        "UVC + ORT v14 Bridge DLL",
+        &repo_root.join("bin").join("ic_media_ort_bridge.dll"),
     );
     check_asset(
         "CUDA llama-server.exe",
@@ -107,91 +1051,89 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Zero-VRAM Piper VITS",
         &repo_root.join("bin").join("piper").join("piper").join("piper.exe"),
     );
-    check_asset(
-        "Native ONNX Runtime DLL",
-        &repo_root
-            .join("bin")
-            .join("piper")
-            .join("piper")
-            .join("onnxruntime.dll"),
-    );
-    check_asset(
-        "ArcFace 512-D ONNX",
-        &repo_root.join("static").join("biometrics").join("w600k_mbf.onnx"),
-    );
-    check_asset(
-        "WeSpeaker Voice ONNX",
-        &repo_root
-            .join("static")
-            .join("biometrics")
-            .join("voxceleb_resnet34_LM.onnx"),
-    );
 
-    let dll_path = repo_root.join("bin").join("kinect_bridge_enhanced.dll");
-    match KinectBridgeV3::load(&dll_path) {
-        Ok(bridge) => {
-            let count = bridge.sensor_count().unwrap_or(0);
-            println!(
-                "  [READY  ] C++ FFI Bridge             -> {} (flags=0x{:02X})",
-                bridge.version(),
-                bridge.feature_flags()
-            );
-            println!(
-                "  [STANDBY] Passive Kinect Discovery   -> {} Xbox 360 Kinect v1 sensor(s) ready (streams OFF until explicit start)",
-                count
-            );
-
-            if poll_live_frames > 0 && count > 0 {
-                println!(
-                    "  [LIVE   ] Explicit --poll-live {poll_live_frames} requested: opening Kinect v1 RGB-D + 4-Mic AEC..."
-                );
-                bridge
-                    .open_sensor(0, true)
-                    .map_err(|rc| format!("NativeSensorOpen failed: 0x{:08X}", rc as u32))?;
-                let mut pcm_buf = [0i16; 1600];
-                for idx in 0..poll_live_frames {
-                    std::thread::sleep(Duration::from_millis(33));
-                    if let Ok(raw) = bridge.poll_frame() {
-                        let canon = CanonicalSensorFrame::from_kinect_v3(&raw);
-                        let (samples, beam, doa, conf) =
-                            bridge.read_audio_pcm16(&mut pcm_buf).unwrap_or((0, 0.0, 0.0, 0.0));
-                        println!(
-                            "    frame {:03}: flags=0x{:02X} face={} skel={} depth_rms={:.1}mm pcm16={} beam={:.1}deg doa={:.1}deg(conf={:.2}) aec_mode={}",
-                            idx + 1,
-                            raw.frame_flags,
-                            canon.face_tracked,
-                            canon.skeleton_tracked,
-                            canon.depth_liveness_rms_mm,
-                            samples,
-                            beam,
-                            doa,
-                            conf,
-                            canon.audio_aec_mode
-                        );
-                    }
-                }
-                bridge.close_sensor();
-                println!("  [CLOSED ] Kinect v1 sensor streams shut down cleanly.");
-            }
-        }
-        Err(err) => {
-            println!("  [FALLBACK] Kinect v3 DLL unavailable ({err}); using Universal RGB/Sim bus.");
-            let mut sim = SimulatedSensorProvider::default();
-            let _ = sim.poll_canonical_frame();
-        }
-    }
-
-    if probe_only {
-        let (bench_ms, gaze_vec) = run_kinematics_benchmark();
+    let bus = UnifiedSensorBus::discover_passive(repo_root);
+    println!(
+        "  [STANDBY] Passive Sensor Inventory   -> {} Xbox 360 Kinect v1 | {} UVC RGB camera(s) (OFF until Start)",
+        bus.kinect_count,
+        bus.uvc_cameras.len()
+    );
+    if let Some(mb) = bus.media_bridge() {
+        let bio = NativeBiometricEngine::initialize(mb, repo_root)?;
         println!(
-            "  [BENCH  ] 6,000 TrueGaze 60Hz steps  -> {:.3} ms total ({:.4} us/frame, gaze=[{:.3}, {:.3}, {:.3}])",
-            bench_ms,
-            (bench_ms * 1000.0) / 6000.0,
-            gaze_vec[0],
-            gaze_vec[1],
-            gaze_vec[2]
+            "  [READY  ] Native ONNX Runtime v{} -> Face 512-D={} | Voice 256-D={} (0 MiB VRAM)",
+            bio.ort_version,
+            bio.has_face_onnx(),
+            bio.has_voice_onnx()
         );
     }
+
+    if poll_live_frames > 0 {
+        let dll_path = repo_root.join("bin").join("kinect_bridge_enhanced.dll");
+        let bridge = KinectBridgeV3::load(&dll_path)?;
+        if bridge.sensor_count().unwrap_or(0) > 0 {
+            bridge
+                .open_sensor(0, true)
+                .map_err(|rc| format!("NativeSensorOpen failed: 0x{:08X}", rc as u32))?;
+            let mut pcm_buf = [0i16; 1600];
+            for idx in 0..poll_live_frames {
+                std::thread::sleep(Duration::from_millis(33));
+                if let Ok(raw) = bridge.poll_frame() {
+                    let canon = CanonicalSensorFrame::from_kinect_v3(&raw);
+                    let (samples, beam, doa, conf) =
+                        bridge.read_audio_pcm16(&mut pcm_buf).unwrap_or((0, 0.0, 0.0, 0.0));
+                    println!(
+                        "    frame {:03}: flags=0x{:02X} face={} skel={} depth={:.1}mm pcm16={} beam={:.1}° doa={:.1}°(c={:.2})",
+                        idx + 1,
+                        raw.frame_flags,
+                        canon.face_tracked,
+                        canon.skeleton_tracked,
+                        canon.depth_liveness_rms_mm,
+                        samples,
+                        beam,
+                        doa,
+                        conf
+                    );
+                }
+            }
+            bridge.close_sensor();
+        }
+    }
+
+    if gpu_smoke {
+        run_headless_gpu_smoke()?;
+    }
     println!("========================================================================");
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let repo_root = resolve_repo_root();
+
+    let probe_flag = args.iter().any(|a| a == "--probe");
+    let gpu_smoke_flag = args.iter().any(|a| a == "--headless-gpu-smoke");
+    let poll_live_frames: usize = args
+        .windows(2)
+        .find(|w| w[0] == "--poll-live")
+        .and_then(|w| w[1].parse::<usize>().ok())
+        .unwrap_or(0);
+
+    if probe_flag || gpu_smoke_flag || poll_live_frames > 0 {
+        run_cli_probe(&repo_root, poll_live_frames, gpu_smoke_flag)?;
+        return Ok(());
+    }
+
+    let start_overlay = args.iter().any(|a| a == "--overlay");
+    let initial_mode = if start_overlay {
+        WindowDisplayMode::TransparentCompanionOverlay
+    } else {
+        WindowDisplayMode::DesktopStudio
+    };
+
+    let event_loop = EventLoop::new()?;
+    event_loop.set_control_flow(ControlFlow::Poll);
+    let mut app = LivingAvatarApp::new(repo_root, initial_mode)?;
+    event_loop.run_app(&mut app)?;
     Ok(())
 }

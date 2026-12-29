@@ -1,0 +1,15 @@
+[package]
+name = "impression-avatar-renderer"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+impression-avatar-core = { path = "../avatar-core" }
+wgpu = "24"
+bytemuck = { version = "1.21", features = ["derive"] }
+serde_json = "1.0"
+
+[lib]
+path = "src/lib.rs"

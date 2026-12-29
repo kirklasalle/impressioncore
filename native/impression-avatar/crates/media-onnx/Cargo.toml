@@ -1,0 +1,13 @@
+[package]
+name = "impression-media-onnx"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+impression-avatar-core = { path = "../avatar-core" }
+impression-kinect-ffi = { path = "../kinect-ffi" }
+
+[lib]
+path = "src/lib.rs"
