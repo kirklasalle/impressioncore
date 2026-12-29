@@ -11,6 +11,7 @@ import re
 import shutil
 import time
 import wave
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -18,12 +19,12 @@ import numpy as np
 
 logger = logging.getLogger("ImpressionCore.VoiceCloning")
 
-_SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 def _validate_safe_slug(value: str, label: str) -> str:
     cleaned = (value or "").strip()
-    if not _SAFE_NAME_RE.fullmatch(cleaned):
+    if not _SAFE_NAME_RE.fullmatch(cleaned) or ".." in cleaned:
         raise ValueError(f"Unsafe {label}: {value!r}")
     return cleaned
 
@@ -250,9 +251,19 @@ def build_gcp_piper_training_plan(
 class SovereignVoiceRegistry:
     """Validates, registers, and activates local CPU Piper VITS ONNX voices."""
 
-    def __init__(self, voices_dir: Path | str) -> None:
+    def __init__(
+        self,
+        voices_dir: Path | str,
+        *,
+        allowed_source_roots: Sequence[Path | str] | None = None,
+    ) -> None:
         self.voices_dir = Path(voices_dir).resolve()
         self.voices_dir.mkdir(parents=True, exist_ok=True)
+        self.allowed_source_roots: tuple[Path, ...] | None = (
+            tuple(Path(root).resolve() for root in allowed_source_roots)
+            if allowed_source_roots is not None
+            else None
+        )
         self.registry_path = self.voices_dir / "voice_registry.json"
         self._voices: dict[str, dict[str, Any]] = self._load_registry()
 
@@ -281,6 +292,15 @@ class SovereignVoiceRegistry:
         slug = _validate_safe_slug(voice_name, "voice_name")
         src_onnx = Path(onnx_path).resolve()
         src_cfg = Path(config_json_path).resolve()
+        if src_onnx.suffix.lower() != ".onnx":
+            raise ValueError(f"Piper voice file must have .onnx extension: {src_onnx.name}")
+        if not src_cfg.name.lower().endswith(".json"):
+            raise ValueError(f"Piper config sidecar must have .json extension: {src_cfg.name}")
+        if self.allowed_source_roots is not None:
+            if not any(src_onnx.is_relative_to(root) for root in self.allowed_source_roots):
+                raise ValueError(f"Voice ONNX path outside allowed directories: {src_onnx}")
+            if not any(src_cfg.is_relative_to(root) for root in self.allowed_source_roots):
+                raise ValueError(f"Voice config path outside allowed directories: {src_cfg}")
         if not src_onnx.is_file() or src_onnx.stat().st_size == 0:
             raise ValueError(f"Invalid Piper ONNX model file: {src_onnx}")
         if not src_cfg.is_file():

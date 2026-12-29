@@ -30,6 +30,11 @@ LOG_DIR = ROOT / "logs" / "launcher"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from src.core.utils.runtime_env import (
+    assign_process_to_kill_on_close_job,
+    configure_runtime_scratch_env,
+)
+
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE)
 _HEADER_KEY_RE = re.compile(
     r"((?:x-api-key|api_key|IMPRESSIONCORE_API_KEY)['\"\s:=]+)([^\s'\",;]+)",
@@ -234,12 +239,18 @@ class ManagedProcess:
             errors="replace",
             bufsize=1,
         )
+        job_bound = assign_process_to_kill_on_close_job(self.proc)
         self.tracer.log(
             "INFO",
             "service_start",
-            f"Started {name} with PID {self.proc.pid} (log: {self.latest_log_path})",
+            f"Started {name} with PID {self.proc.pid} (job_bound={job_bound}, log: {self.latest_log_path})",
             event="service_started",
-            data={"service": name, "pid": self.proc.pid, "log_path": str(self.latest_log_path)},
+            data={
+                "service": name,
+                "pid": self.proc.pid,
+                "job_bound": job_bound,
+                "log_path": str(self.latest_log_path),
+            },
         )
         self._reader = threading.Thread(target=self._pump_output, daemon=True, name=f"logpump-{name}")
         self._reader.start()
@@ -610,6 +621,14 @@ def main(argv: list[str] | None = None) -> int:
         tracer.log("INFO", "port_check", "Ports 8000 and 5173 are available.", event="ports_clear")
 
         base_env = os.environ.copy()
+        scratch_dirs = configure_runtime_scratch_env(base_env)
+        tracer.log(
+            "INFO",
+            "runtime_scratch",
+            f"Pinned runtime scratch & temp buffers to {scratch_dirs['root']}",
+            event="runtime_scratch_configured",
+            data={"runtime_root": str(scratch_dirs["root"]), "temp_dir": str(scratch_dirs["temp"])},
+        )
         api_key = base_env.get("IMPRESSIONCORE_API_KEY") or secrets.token_urlsafe(48)
         base_env["IMPRESSIONCORE_API_KEY"] = api_key
         tracer.register_secret(api_key)

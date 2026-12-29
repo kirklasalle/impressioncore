@@ -10,7 +10,7 @@ from typing import Any
 
 from src.orchestrator.unified_triad import SAFE_LLM_NEXUS_COMMANDS
 
-_SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _NEXUS_EXPR_RE = re.compile(r"\(([A-Z][A-Z0-9_-]*)\b")
 _DISALLOWED_LAW8_TOKENS = ("COGNITIVESTATE.DECEPTIVE", "COGNITIVE_STATE.DECEPTIVE", "DECEPTIVE_GAZE", "DECEPTION_SCORE")
 _CANONICAL_MCP_SERVERS = frozenset({"goliath", "ids", "eds", "ipa", "vrgc", "dpa", "web-search", "loc"})
@@ -18,7 +18,7 @@ _CANONICAL_MCP_SERVERS = frozenset({"goliath", "ids", "eds", "ipa", "vrgc", "dpa
 
 def _validate_slug(value: str, field: str) -> str:
     cleaned = (value or "").strip()
-    if not _SAFE_SLUG_RE.fullmatch(cleaned):
+    if not _SAFE_SLUG_RE.fullmatch(cleaned) or ".." in cleaned:
         raise ValueError(f"Unsafe {field}: {value!r}")
     return cleaned
 

@@ -231,7 +231,6 @@ export default function VirtualIdVoiceModal({
                 observed_poses: challenge ? posesList : null,
                 spoken_transcript: challenge?.spoken_phrase || null,
                 avatar_mesh_sha256: latestFusionSha256 || null,
-                liveness_passed: true,
             };
             const resp = await axios.post('/v1/identity/enroll', payload);
             setEnrollResult(resp.data);
@@ -260,7 +259,6 @@ export default function VirtualIdVoiceModal({
                 did: activeDid,
                 use_live_sensor: useLiveSensor,
                 image_b64: !useLiveSensor && browserImageB64 ? browserImageB64 : null,
-                liveness_passed: true,
             });
             setVerifyResult(resp.data);
             setFeedback(

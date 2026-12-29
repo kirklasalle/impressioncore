@@ -20,6 +20,14 @@ import weakref
 from pathlib import Path
 from typing import Any
 
+from src.core.utils.runtime_env import (
+    assign_process_to_kill_on_close_job,
+    configure_runtime_scratch_env,
+    prune_directory_ring_buffer,
+)
+
+MAX_AUDIO_CACHE_FILES = 50
+
 _DIGRAPH_VISEMES = {
     "th": "TH",
     "ch": "CH",
@@ -105,6 +113,8 @@ class TTSService:
     def __init__(self, *, persistent_piper: bool = True) -> None:
         self.logger = logging.getLogger("TTSService")
         project_root = Path(__file__).resolve().parents[2]
+        scratch_dirs = configure_runtime_scratch_env()
+        self.temp_dir = str(scratch_dirs["audio_temp"])
         self.output_dir = str(project_root / "static" / "audio_cache")
         os.makedirs(self.output_dir, exist_ok=True)
         self.piper_model = os.environ.get("IMPRESSIONCORE_PIPER_MODEL", "").strip()
@@ -202,6 +212,7 @@ class TTSService:
             shell=False,
             startupinfo=startupinfo,
         )
+        assign_process_to_kill_on_close_job(proc)
         out_q: queue.Queue[str] = queue.Queue()
 
         def _reader() -> None:
@@ -243,7 +254,8 @@ class TTSService:
             return None
         tmp_path = ""
         try:
-            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+            os.makedirs(self.temp_dir, exist_ok=True)
+            with tempfile.NamedTemporaryFile(suffix=".wav", dir=self.temp_dir, delete=False) as tmp:
                 tmp_path = tmp.name
             if self.persistent_piper and os.path.isfile(self.piper_bin):
                 warm_bytes = self._synthesize_piper_persistent(text, tmp_path)
@@ -294,7 +306,8 @@ class TTSService:
         try:
             import pyttsx3
 
-            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+            os.makedirs(self.temp_dir, exist_ok=True)
+            with tempfile.NamedTemporaryFile(suffix=".wav", dir=self.temp_dir, delete=False) as tmp:
                 tmp_path = tmp.name
             engine = pyttsx3.init()
             if emotion == "calm":
@@ -385,6 +398,7 @@ class TTSService:
         Path(filepath).write_bytes(result["audio_bytes"])
         if not os.path.exists(filepath) or os.path.getsize(filepath) <= 44:
             raise RuntimeError("TTS output file was not created")
+        prune_directory_ring_buffer(self.output_dir, pattern="tts_*.wav", max_files=MAX_AUDIO_CACHE_FILES)
         return f"/audio/{filename}"
 
     def get_voices(self):

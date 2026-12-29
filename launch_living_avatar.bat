@@ -32,6 +32,12 @@ if not defined PY_EXE (
 
 set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8"
+if exist "G:\" (
+    if not exist "G:\ImpressionCore_Runtime\temp" mkdir "G:\ImpressionCore_Runtime\temp"
+    set "IMPRESSIONCORE_RUNTIME_ROOT=G:\ImpressionCore_Runtime"
+    set "TEMP=G:\ImpressionCore_Runtime\temp"
+    set "TMP=G:\ImpressionCore_Runtime\temp"
+)
 
 "%PY_EXE%" "%REPO_ROOT%\src\dev_tools\scripts\launch_living_avatar.py" %*
 set "EXIT_CODE=%ERRORLEVEL%"

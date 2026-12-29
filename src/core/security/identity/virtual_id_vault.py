@@ -381,12 +381,13 @@ class OfficialVirtualIDVault:
         depth_veto: bool = False,
         face_threshold: float = 0.72,
         voice_threshold: float = 0.70,
+        require_enrolled_modalities: bool = True,
     ) -> dict[str, Any]:
         """Decrypt stored templates in-memory only and verify biometrics + liveness."""
         if depth_veto:
-            return {"verified": False, "did": did, "reason": "depth_anti_spoofing_veto"}
+            return {"verified": False, "did": did, "reason": "depth_anti_spoofing_veto", "assurance_tier": "none"}
         if not liveness_passed:
-            return {"verified": False, "did": did, "reason": "liveness_failed"}
+            return {"verified": False, "did": did, "reason": "liveness_failed", "assurance_tier": "none"}
 
         with contextlib.closing(self._connect()) as conn:
             row = conn.execute(
@@ -397,14 +398,14 @@ class OfficialVirtualIDVault:
                 (did,),
             ).fetchone()
         if row is None:
-            return {"verified": False, "did": did, "reason": "unknown_did"}
+            return {"verified": False, "did": did, "reason": "unknown_did", "assurance_tier": "none"}
         if int(row[3]) != 0:
-            return {"verified": False, "did": did, "reason": "identity_revoked"}
+            return {"verified": False, "did": did, "reason": "identity_revoked", "assurance_tier": "none"}
 
         manifest = json.loads(row[2])
         manifest_check = verify_provenance_manifest(manifest)
         if not manifest_check["valid"]:
-            return {"verified": False, "did": did, "reason": manifest_check["reason"]}
+            return {"verified": False, "did": did, "reason": manifest_check["reason"], "assurance_tier": "none"}
 
         master_key = self._get_master_key()
         plaintext = AESGCM(master_key).decrypt(
@@ -413,20 +414,50 @@ class OfficialVirtualIDVault:
             f"{did}:biometrics:v1".encode(),
         )
         stored = json.loads(plaintext.decode("utf-8"))
+        has_stored_face = stored.get("face_embedding") is not None
+        has_stored_voice = stored.get("voiceprint") is not None
+
+        if require_enrolled_modalities:
+            if has_stored_face and face_embedding is None:
+                return {
+                    "verified": False,
+                    "did": did,
+                    "subject_name": manifest.get("subject_name"),
+                    "reason": "missing_enrolled_face",
+                    "assurance_tier": "none",
+                }
+            if has_stored_voice and voiceprint is None:
+                return {
+                    "verified": False,
+                    "did": did,
+                    "subject_name": manifest.get("subject_name"),
+                    "reason": "missing_enrolled_voiceprint",
+                    "assurance_tier": "none",
+                }
 
         face_score = None
         face_ok = True
-        if face_embedding is not None:
+        if face_embedding is not None and has_stored_face:
             face_score = cosine_similarity(face_embedding, stored["face_embedding"])
             face_ok = face_score >= face_threshold
 
         voice_score = None
         voice_ok = True
-        if voiceprint is not None and stored.get("voiceprint") is not None:
+        if voiceprint is not None and has_stored_voice:
             voice_score = cosine_similarity(voiceprint, stored["voiceprint"])
             voice_ok = voice_score >= voice_threshold
 
         verified = bool((face_embedding is not None or voiceprint is not None) and face_ok and voice_ok)
+        if verified:
+            if face_embedding is not None and voiceprint is not None and has_stored_voice:
+                assurance_tier = "sovereign_multimodal"
+            elif face_embedding is not None:
+                assurance_tier = "standard_visual"
+            else:
+                assurance_tier = "standard_voice"
+        else:
+            assurance_tier = "none"
+
         reason = "verified" if verified else ("face_mismatch" if not face_ok else "voice_mismatch")
         return {
             "verified": verified,
@@ -434,6 +465,7 @@ class OfficialVirtualIDVault:
             "subject_name": manifest.get("subject_name"),
             "face_similarity": round(face_score, 4) if face_score is not None else None,
             "voice_similarity": round(voice_score, 4) if voice_score is not None else None,
+            "assurance_tier": assurance_tier,
             "reason": reason,
         }
 

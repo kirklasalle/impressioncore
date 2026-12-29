@@ -19,6 +19,7 @@ from src.intelligence.tts_service import TTSService
 from src.intelligence.voice_cloning_pipeline import (
     SovereignVoiceRegistry,
     VoiceDatasetCurator,
+    _validate_safe_slug,
     build_gcp_piper_training_plan,
 )
 from src.interfaces import api_state
@@ -30,10 +31,20 @@ router = APIRouter()
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
 _DEFAULT_VAULT_DB = _PROJECT_ROOT / "static" / "virtual_id_vault" / "virtual_id_vault.db"
 _DEFAULT_VOICES_DIR = _PROJECT_ROOT / "static" / "voices"
+_ALLOWED_VOICE_IMPORT_DIRS = (_DEFAULT_VOICES_DIR, _PROJECT_ROOT / "models" / "voices")
 _DEFAULT_VOICE_DATASETS_DIR = _PROJECT_ROOT / "data" / "voice_datasets"
 
 _face_encoder = FaceBiometricEncoder()
 _voice_encoder = VoiceprintEncoder()
+
+
+def _resolve_confined_dataset_dir(base_dir: Path, speaker_name: str) -> Path:
+    slug = _validate_safe_slug(speaker_name, "speaker_name")
+    root = base_dir.resolve()
+    candidate = (root / slug).resolve()
+    if candidate == root or not candidate.is_relative_to(root):
+        raise ValueError(f"Speaker dataset directory escaped root: {speaker_name!r}")
+    return candidate
 
 
 def get_vault() -> OfficialVirtualIDVault:
@@ -55,7 +66,7 @@ def get_challenge_manager() -> ActiveChallengeManager:
 def get_voice_registry() -> SovereignVoiceRegistry:
     reg = getattr(api_state, "voice_registry", None)
     if reg is None:
-        reg = SovereignVoiceRegistry(_DEFAULT_VOICES_DIR)
+        reg = SovereignVoiceRegistry(_DEFAULT_VOICES_DIR, allowed_source_roots=_ALLOWED_VOICE_IMPORT_DIRS)
         api_state.voice_registry = reg
     return reg
 
@@ -134,25 +145,11 @@ def _evaluate_liveness(
     challenge_id: str | None,
     observed_poses: list[str] | None,
     spoken_transcript: str | None,
-    explicit_liveness: bool,
+    audio_pcm16_b64: str | None = None,
     live_img: np.ndarray | None = None,
     live_depth: np.ndarray | None = None,
-) -> tuple[bool, bool, str]:
-    depth_veto = False
-    liveness_ok = bool(explicit_liveness)
-    method = "direct_attestation"
-
-    if challenge_id:
-        chal_res = get_challenge_manager().verify_challenge(
-            challenge_id,
-            observed_poses=observed_poses,
-            spoken_transcript=spoken_transcript,
-        )
-        if not chal_res["passed"]:
-            return False, False, f"active_challenge:{chal_res['reason']}"
-        liveness_ok = True
-        method = "active_challenge"
-
+) -> tuple[bool, bool, str, np.ndarray | None]:
+    """Evaluate liveness strictly from server-verified depth, challenge, or RGB image evidence."""
     img = _decode_bgr_image(image_b64) if image_b64 else live_img
     depth_arr = _decode_depth_array(depth_b64, depth_shape) if depth_b64 else live_depth
 
@@ -162,19 +159,38 @@ def _evaluate_liveness(
             roi = tuple(bbox) if bbox and len(bbox) == 4 else (0, 0, w, h)
             res = get_liveness_detector().check_liveness(img, roi, depth_frame=depth_arr)
             if res.depth_veto:
-                return False, True, "kinect_3d_depth_veto"
-            liveness_ok = bool(res.is_live or explicit_liveness)
-            method = "kinect_3d_depth_veto"
-        else:
-            dh, dw = depth_arr.shape[:2]
-            roi = tuple(bbox) if bbox and len(bbox) == 4 else (0, 0, dw, dh)
-            score, _, veto, _ = get_liveness_detector().analyze_depth_surface(depth_arr, roi)
-            if veto:
-                return False, True, "kinect_3d_depth_veto"
-            liveness_ok = score >= 0.6
-            method = "kinect_3d_depth_veto"
+                return False, True, "kinect_3d_depth_veto", img
+            return bool(res.is_live), False, "kinect_3d_depth_veto", img
+        dh, dw = depth_arr.shape[:2]
+        roi = tuple(bbox) if bbox and len(bbox) == 4 else (0, 0, dw, dh)
+        score, _, veto, _ = get_liveness_detector().analyze_depth_surface(depth_arr, roi)
+        if veto:
+            return False, True, "kinect_3d_depth_veto", img
+        return score >= 0.6, False, "kinect_3d_depth_veto", img
 
-    return liveness_ok, depth_veto, method
+    if challenge_id:
+        resolved_transcript = spoken_transcript
+        if not resolved_transcript and audio_pcm16_b64:
+            stt = getattr(api_state, "stt_service", None)
+            if stt is not None and hasattr(stt, "transcribe_pcm16"):
+                stt_res = stt.transcribe_pcm16(base64.b64decode(audio_pcm16_b64))
+                resolved_transcript = stt_res.get("text") or ""
+        chal_res = get_challenge_manager().verify_challenge(
+            challenge_id,
+            observed_poses=observed_poses,
+            spoken_transcript=resolved_transcript,
+        )
+        if not chal_res["passed"]:
+            return False, False, f"active_challenge:{chal_res['reason']}", img
+        return True, False, "active_challenge", img
+
+    if img is not None:
+        h, w = img.shape[:2]
+        roi = tuple(bbox) if bbox and len(bbox) == 4 else (0, 0, w, h)
+        res = get_liveness_detector().check_liveness(img, roi)
+        return bool(res.is_live), False, "rgb_passive_liveness", img
+
+    return False, False, "unverified_raw_vector", None
 
 
 class ChallengeRequest(BaseModel):
@@ -193,7 +209,7 @@ class EnrollRequest(BaseModel):
     challenge_id: str | None = None
     observed_poses: list[str] | None = None
     spoken_transcript: str | None = None
-    liveness_passed: bool = True
+    liveness_passed: bool = False
     avatar_mesh_sha256: str | None = None
     voice_model_sha256: str | None = None
     uks_namespace: str = "default"
@@ -212,7 +228,8 @@ class VerifyRequest(BaseModel):
     challenge_id: str | None = None
     observed_poses: list[str] | None = None
     spoken_transcript: str | None = None
-    liveness_passed: bool = True
+    liveness_passed: bool = False
+    allow_single_factor_fallback: bool = False
     use_live_sensor: bool = False
 
 
@@ -277,7 +294,7 @@ async def enroll_virtual_id(req: EnrollRequest) -> dict[str, Any]:
         )
 
     try:
-        liveness_ok, depth_veto, method = _evaluate_liveness(
+        liveness_ok, depth_veto, method, decoded_img = _evaluate_liveness(
             image_b64=req.image_b64,
             depth_b64=req.depth_b64,
             depth_shape=req.depth_shape,
@@ -285,7 +302,7 @@ async def enroll_virtual_id(req: EnrollRequest) -> dict[str, Any]:
             challenge_id=req.challenge_id,
             observed_poses=req.observed_poses,
             spoken_transcript=req.spoken_transcript,
-            explicit_liveness=req.liveness_passed,
+            audio_pcm16_b64=req.audio_pcm16_b64,
             live_img=live_img,
             live_depth=live_depth,
         )
@@ -299,11 +316,8 @@ async def enroll_virtual_id(req: EnrollRequest) -> dict[str, Any]:
         )
 
     face_vec = req.face_embedding
-    if face_vec is None:
-        if req.image_b64:
-            face_vec = _face_encoder.encode(_decode_bgr_image(req.image_b64))["embedding"]
-        elif live_img is not None:
-            face_vec = _face_encoder.encode(live_img)["embedding"]
+    if face_vec is None and decoded_img is not None:
+        face_vec = _face_encoder.encode(decoded_img, bbox=req.bbox)["embedding"]
     if face_vec is None:
         raise HTTPException(status_code=400, detail="Provide image_b64, face_embedding, or active use_live_sensor")
 
@@ -337,7 +351,7 @@ async def verify_virtual_id(req: VerifyRequest) -> dict[str, Any]:
         )
 
     try:
-        liveness_ok, depth_veto, method = _evaluate_liveness(
+        liveness_ok, depth_veto, method, decoded_img = _evaluate_liveness(
             image_b64=req.image_b64,
             depth_b64=req.depth_b64,
             depth_shape=req.depth_shape,
@@ -345,7 +359,7 @@ async def verify_virtual_id(req: VerifyRequest) -> dict[str, Any]:
             challenge_id=req.challenge_id,
             observed_poses=req.observed_poses,
             spoken_transcript=req.spoken_transcript,
-            explicit_liveness=req.liveness_passed,
+            audio_pcm16_b64=req.audio_pcm16_b64,
             live_img=live_img,
             live_depth=live_depth,
         )
@@ -353,11 +367,8 @@ async def verify_virtual_id(req: VerifyRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     face_vec = req.face_embedding
-    if face_vec is None:
-        if req.image_b64:
-            face_vec = _face_encoder.encode(_decode_bgr_image(req.image_b64))["embedding"]
-        elif live_img is not None:
-            face_vec = _face_encoder.encode(live_img)["embedding"]
+    if face_vec is None and decoded_img is not None:
+        face_vec = _face_encoder.encode(decoded_img, bbox=req.bbox)["embedding"]
 
     voice_vec = req.voiceprint
     if voice_vec is None and req.audio_pcm16_b64:
@@ -369,6 +380,7 @@ async def verify_virtual_id(req: VerifyRequest) -> dict[str, Any]:
         voiceprint=voice_vec,
         liveness_passed=liveness_ok,
         depth_veto=depth_veto,
+        require_enrolled_modalities=not req.allow_single_factor_fallback,
     )
     result["liveness_method"] = method
     return result
@@ -390,7 +402,7 @@ async def revoke_virtual_id(did: str) -> dict[str, Any]:
 async def add_voice_dataset_clip(req: VoiceClipRequest) -> dict[str, Any]:
     try:
         pcm = base64.b64decode(req.audio_pcm16_b64)
-        ds_dir = _DEFAULT_VOICE_DATASETS_DIR / req.speaker_name
+        ds_dir = _resolve_confined_dataset_dir(_DEFAULT_VOICE_DATASETS_DIR, req.speaker_name)
         curator = VoiceDatasetCurator(ds_dir, speaker_name=req.speaker_name)
         return curator.add_clip(
             pcm,
@@ -406,7 +418,7 @@ async def add_voice_dataset_clip(req: VoiceClipRequest) -> dict[str, Any]:
 @router.post("/v1/voice/gcp/plan")
 async def generate_gcp_piper_plan(req: GCPPiperPlanRequest) -> dict[str, Any]:
     try:
-        ds_dir = _DEFAULT_VOICE_DATASETS_DIR / req.speaker_name
+        ds_dir = _resolve_confined_dataset_dir(_DEFAULT_VOICE_DATASETS_DIR, req.speaker_name)
         return build_gcp_piper_training_plan(
             project_id=req.project_id,
             bucket_uri=req.bucket_uri,

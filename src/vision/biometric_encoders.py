@@ -55,6 +55,10 @@ class FaceBiometricEncoder:
         self.onnx_path = raw_path
         self.backend_name = "local_descriptor_512d"
         self._session = None
+        self._cascade = None
+        cascade_path = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
+        if os.path.exists(cascade_path):
+            self._cascade = cv2.CascadeClassifier(cascade_path)
 
         if self.onnx_path and os.path.exists(self.onnx_path):
             try:
@@ -66,21 +70,61 @@ class FaceBiometricEncoder:
                 logger.warning("InsightFace ONNX load failed, falling back to local descriptor: %s", exc)
                 self._session = None
 
-    def encode(self, face_bgr: np.ndarray) -> dict[str, Any]:
+    def _extract_face_roi(
+        self,
+        face_bgr: np.ndarray,
+        bbox: Sequence[int] | None = None,
+    ) -> tuple[np.ndarray, bool]:
+        """Crop tight face ROI (with 15% margin) from full camera frames before 112x112 ArcFace resize."""
+        h, w = face_bgr.shape[:2]
+        if bbox is not None and len(bbox) == 4:
+            bx, by, bw, bh = (int(bbox[0]), int(bbox[1]), int(bbox[2]), int(bbox[3]))
+            if bw >= 24 and bh >= 24:
+                x1, y1 = max(0, bx), max(0, by)
+                x2, y2 = min(w, bx + bw), min(h, by + bh)
+                if (x2 - x1) >= 24 and (y2 - y1) >= 24:
+                    return face_bgr[y1:y2, x1:x2], True
+
+        if min(h, w) >= 200 and self._cascade is not None and not self._cascade.empty():
+            gray = cv2.cvtColor(face_bgr, cv2.COLOR_BGR2GRAY)
+            faces = self._cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(48, 48))
+            if len(faces) > 0:
+                fx, fy, fw, fh = max(faces, key=lambda rect: int(rect[2]) * int(rect[3]))
+                mx, my = int(fw * 0.05), int(fh * 0.05)
+                x1, y1 = max(0, int(fx) - mx), max(0, int(fy) - my)
+                x2, y2 = min(w, int(fx + fw) + mx), min(h, int(fy + fh) + my)
+                if (x2 - x1) >= 32 and (y2 - y1) >= 32:
+                    return face_bgr[y1:y2, x1:x2], True
+
+        return face_bgr, False
+
+    def encode(
+        self,
+        face_bgr: np.ndarray,
+        *,
+        bbox: Sequence[int] | None = None,
+    ) -> dict[str, Any]:
         """Encode cropped or full BGR face image into a 512-D L2-normalized embedding."""
         if face_bgr is None or face_bgr.size == 0:
             raise ValueError("face_bgr must not be empty")
 
+        roi_bgr, face_cropped = self._extract_face_roi(face_bgr, bbox=bbox)
+
         if self._session is not None:
-            rgb = cv2.resize(face_bgr, (112, 112))[:, :, ::-1].astype(np.float32)
+            rgb = cv2.resize(roi_bgr, (112, 112))[:, :, ::-1].astype(np.float32)
             blob = ((rgb - 127.5) / 128.0).transpose(2, 0, 1)[None, ...]
             input_name = self._session.get_inputs()[0].name
             out = self._session.run(None, {input_name: blob})[0]
             emb = _l2_normalize(np.asarray(out, dtype=np.float32))
-            return {"embedding": emb.tolist(), "dim": int(emb.size), "backend": self.backend_name}
+            return {
+                "embedding": emb.tolist(),
+                "dim": int(emb.size),
+                "backend": self.backend_name,
+                "face_cropped": face_cropped,
+            }
 
         # Deterministic CPU spatial-frequency + Sobel gradient descriptor (512-D, zero downloads)
-        resized = cv2.resize(face_bgr, (64, 64), interpolation=cv2.INTER_AREA)
+        resized = cv2.resize(roi_bgr, (64, 64), interpolation=cv2.INTER_AREA)
         gray = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
         gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
         gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)

@@ -6,9 +6,11 @@ manages model loading/unloading, and handles LRU model eviction.
 Ported from Prism's TypeScript implementation.
 """
 
+from __future__ import annotations
+
 import collections
+import contextlib
 import logging
-import os
 import re
 import shutil
 import subprocess
@@ -16,7 +18,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 logger = logging.getLogger("agent0core.supervisor")
 
@@ -24,24 +26,24 @@ class LlamaModelSlot:
     def __init__(self, slot_id: int, port: int):
         self.id = slot_id
         self.port = port
-        self.model_alias: Optional[str] = None
-        self.model_path: Optional[str] = None
-        self.pid: Optional[int] = None
+        self.model_alias: str | None = None
+        self.model_path: str | None = None
+        self.pid: int | None = None
         self.status: str = "empty"  # empty, loading, ready, error
         self.last_active: float = 0.0
-        self.error: Optional[str] = None
-        self.draft_model_path: Optional[str] = None
+        self.error: str | None = None
+        self.draft_model_path: str | None = None
         self.draft_max: int = 16
         self.draft_min: int = 5
         self.draft_p_min: float = 0.9
-        self.gpu_layers: Optional[int] = None
+        self.gpu_layers: int | None = None
         self.flash_attn: bool = False
         self.context_size: int = 4096
         self.cache_type_k: str = "q8_0"
         self.cache_type_v: str = "q8_0"
         self.jinja: bool = True
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "id": self.id,
             "port": self.port,
@@ -68,9 +70,9 @@ class LlamaCppSupervisor:
         self,
         binary_path: str = "llama-server",
         base_port: int = 8081,
-        max_slots: int = 5,
+        max_slots: int = 1,
         default_context: int = 4096,
-        models_dir: Optional[str] = None
+        models_dir: str | None = None
     ):
         project_root = Path(__file__).resolve().parents[2]
         if binary_path == "llama-server" and not shutil.which("llama-server"):
@@ -81,20 +83,20 @@ class LlamaCppSupervisor:
         self.base_port = base_port
         self.max_slots = max_slots
         self.default_context = default_context
-        
+
         # Resolve models directory
         if models_dir is None:
             self.models_dir = str(project_root / "models")
         else:
             self.models_dir = models_dir
-            
-        self.slots: List[LlamaModelSlot] = [
+
+        self.slots: list[LlamaModelSlot] = [
             LlamaModelSlot(i, base_port + i) for i in range(max_slots)
         ]
-        self.processes: Dict[int, subprocess.Popen] = {}
+        self.processes: dict[int, subprocess.Popen] = {}
         self._lock = threading.Lock()
 
-    def get_config(self) -> Dict[str, Any]:
+    def get_config(self) -> dict[str, Any]:
         return {
             "binaryPath": self.binary_path,
             "basePort": self.base_port,
@@ -106,11 +108,11 @@ class LlamaCppSupervisor:
     def set_binary_path(self, path: str) -> None:
         self.binary_path = path
 
-    def get_snapshot(self) -> List[Dict[str, Any]]:
+    def get_snapshot(self) -> list[dict[str, Any]]:
         with self._lock:
             return [s.to_dict() for s in self.slots]
 
-    def discover_local_models(self) -> List[str]:
+    def discover_local_models(self) -> list[str]:
         p = Path(self.models_dir)
         if not p.exists():
             return []
@@ -124,10 +126,10 @@ class LlamaCppSupervisor:
             logger.warning(f"Error discovering local models: {e}")
             return []
 
-    _SAFE_ALIAS_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+    _SAFE_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
-    def get_model_path(self, alias: str) -> Optional[str]:
-        if not isinstance(alias, str) or not self._SAFE_ALIAS_RE.fullmatch(alias):
+    def get_model_path(self, alias: str) -> str | None:
+        if not isinstance(alias, str) or not self._SAFE_ALIAS_RE.fullmatch(alias) or ".." in alias:
             logger.warning("Rejected unsafe model alias: %r", alias)
             return None
         base_dir = Path(self.models_dir).resolve()
@@ -137,7 +139,7 @@ class LlamaCppSupervisor:
             return None
         return str(full_path) if full_path.exists() else None
 
-    def get_port_for_alias(self, model_alias: str) -> Optional[int]:
+    def get_port_for_alias(self, model_alias: str) -> int | None:
         with self._lock:
             for slot in self.slots:
                 if slot.model_alias == model_alias and slot.status == "ready":
@@ -149,17 +151,17 @@ class LlamaCppSupervisor:
         self,
         model_path: str,
         model_alias: str,
-        ctx_size: Optional[int] = None,
-        draft_model_path: Optional[str] = None,
+        ctx_size: int | None = None,
+        draft_model_path: str | None = None,
         draft_max: int = 16,
         draft_min: int = 5,
         draft_p_min: float = 0.9,
-        gpu_layers: Optional[int] = None,
+        gpu_layers: int | None = None,
         flash_attn: bool = False,
         cache_type_k: str = "q8_0",
         cache_type_v: str = "q8_0",
         jinja: bool = True,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Loads a model into a slot. Evicts oldest slot using LRU if needed."""
         base_dir = Path(self.models_dir).resolve()
         resolved_model = Path(model_path).resolve(strict=False)
@@ -243,11 +245,9 @@ class LlamaCppSupervisor:
 
         proc = self.processes.pop(slot.id, None)
         if proc:
-            try:
+            with contextlib.suppress(Exception):
                 proc.kill()
                 proc.wait(timeout=2)
-            except Exception:
-                pass
 
         slot.status = "empty"
         slot.model_alias = None
@@ -263,7 +263,7 @@ class LlamaCppSupervisor:
         slot.jinja = True
         return True
 
-    def build_launch_args(self, slot: LlamaModelSlot) -> List[str]:
+    def build_launch_args(self, slot: LlamaModelSlot) -> list[str]:
         """Build loopback-pinned CLI arguments optimized for Pascal sm_61 inference."""
         args = [
             self.binary_path,
@@ -344,7 +344,11 @@ class LlamaCppSupervisor:
                 encoding="utf-8",
                 errors="replace"
             )
-            
+            with contextlib.suppress(Exception):
+                from src.core.utils.runtime_env import assign_process_to_kill_on_close_job
+
+                assign_process_to_kill_on_close_job(proc)
+
             with self._lock:
                 self.processes[slot.id] = proc
                 slot.pid = proc.pid
@@ -356,7 +360,7 @@ class LlamaCppSupervisor:
                         break
                     line_str = line.strip()
                     captured_logs.append(line_str)
-                    
+
                     if not is_ready[0]:
                         # Check ready signals across legacy & modern llama-server log formats
                         lower_line = line_str.lower()
@@ -373,7 +377,7 @@ class LlamaCppSupervisor:
 
             stdout_thread = threading.Thread(target=read_stream, args=(proc.stdout, False), daemon=True)
             stderr_thread = threading.Thread(target=read_stream, args=(proc.stderr, True), daemon=True)
-            
+
             stdout_thread.start()
             stderr_thread.start()
 
@@ -395,7 +399,7 @@ class LlamaCppSupervisor:
 
             # Keep monitoring process termination
             proc.wait()
-            
+
             # If we reach here, the process terminated
             with self._lock:
                 # If it was not manually emptied, it is an unexpected crash
@@ -411,20 +415,16 @@ class LlamaCppSupervisor:
                 slot.error = str(e)
             logger.error(f"Failed to start llama-server on slot {slot.id}: {e}")
             if proc and proc.poll() is None:
-                try:
+                with contextlib.suppress(Exception):
                     proc.kill()
-                except Exception:
-                    pass
 
     def shutdown_all(self) -> None:
         with self._lock:
             for slot_id in list(self.processes.keys()):
                 proc = self.processes.pop(slot_id, None)
                 if proc:
-                    try:
+                    with contextlib.suppress(Exception):
                         proc.kill()
-                    except Exception:
-                        pass
             for slot in self.slots:
                 slot.status = "empty"
                 slot.model_alias = None
