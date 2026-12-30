@@ -1,3 +1,5 @@
+import contextlib
+import hashlib
 import json
 import os
 import subprocess
@@ -8,7 +10,7 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from src.core.config.data_paths import PROJECT_ROOT
+from src.core.config.data_paths import CHECKPOINTS_ROOT, PROJECT_ROOT
 from src.interfaces import api_state
 from src.orchestrator.system_logger import log_event
 
@@ -122,13 +124,23 @@ async def start_rlm_training(request_data: dict | None = None):
         api_state._rlm_training_state["started_at"] = time.time()
         api_state._rlm_training_state["current_epoch"] = 0
 
-        # Start training in background process using portable interpreter & project root
-        api_state._rlm_training_process = subprocess.Popen(
-            [sys.executable, "-m", "src.training.rlm.rlm_trainer", "--config", str(resolved_cfg)],
-            cwd=str(PROJECT_ROOT),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-        )
+        # Redirect output to log file (avoid PIPE buffer deadlock) and attach to Win32 job guard
+        log_dir = PROJECT_ROOT / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        rlm_log_fh = open(log_dir / "rlm_trainer.log", "a", encoding="utf-8")
+        try:
+            api_state._rlm_training_process = subprocess.Popen(
+                [sys.executable, "-m", "src.training.rlm.rlm_trainer", "--config", str(resolved_cfg)],
+                cwd=str(PROJECT_ROOT),
+                stdout=rlm_log_fh,
+                stderr=subprocess.STDOUT,
+            )
+        finally:
+            rlm_log_fh.close()
+        with contextlib.suppress(Exception):
+            from src.core.utils.runtime_env import assign_process_to_kill_on_close_job
+
+            assign_process_to_kill_on_close_job(api_state._rlm_training_process)
 
         log_event("RLM", f"Training started with config: {config_path}")
         return {
@@ -162,25 +174,59 @@ async def stop_rlm_training():
         return {"status": "error", "detail": str(e)}
 
 
+def _resolve_confined_rlm_checkpoint(raw_path: str) -> Path:
+    allowed_roots = [
+        CHECKPOINTS_ROOT.resolve(),
+        (PROJECT_ROOT / "checkpoints").resolve(),
+        (PROJECT_ROOT / "models").resolve(),
+    ]
+    candidate = Path(raw_path)
+    resolved = (PROJECT_ROOT / candidate).resolve() if not candidate.is_absolute() else candidate.resolve()
+    if resolved.suffix.lower() not in {".pt", ".pth", ".safetensors"}:
+        raise ValueError("Unsupported checkpoint extension")
+    if not any(resolved.is_relative_to(root) for root in allowed_roots):
+        raise ValueError("Checkpoint path must reside inside allowed checkpoint/model roots")
+    return resolved
+
+
+def _encode_query_state(query: str, seq_len: int = 10, dim: int = 768):
+    import torch
+
+    state = torch.zeros(1, seq_len, dim, dtype=torch.float32)
+    tokens = (query or "").strip().split()[:seq_len] or ["<empty>"]
+    for idx, tok in enumerate(tokens):
+        digest = hashlib.sha256(tok.encode("utf-8")).digest()
+        for j in range(dim):
+            byte_val = digest[j % len(digest)]
+            state[0, idx, j] = (byte_val / 127.5) - 1.0
+    return state
+
+
 @router.post("/v1/rlm/action")
 async def get_rlm_action(request_data: dict):
     """Get policy action for NEXUS state."""
     try:
-        checkpoint_path = request_data.get("checkpoint", "F:/models/checkpoints/rlm/policy_best.pth")
-        query = request_data.get("query", "")
+        default_ckpt = str(CHECKPOINTS_ROOT / "rlm" / "policy_best.pth")
+        raw_ckpt = str(request_data.get("checkpoint") or default_ckpt)
+        query = str(request_data.get("query") or "")
 
-        if not os.path.exists(checkpoint_path):
+        try:
+            ckpt_path = _resolve_confined_rlm_checkpoint(raw_ckpt)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if not ckpt_path.is_file():
             return {"status": "error", "detail": "No trained policy checkpoint found. Run training first."}
 
         import torch
 
         from src.training.rlm.policy_network import RLMPolicyNetwork
 
-        policy = RLMPolicyNetwork.load(checkpoint_path)
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        policy = RLMPolicyNetwork.load(str(ckpt_path), device=device)
         policy.eval()
 
-        # Create mock state (real implementation uses NexusContextManager)
-        state = torch.randn(1, 10, 768)
+        state = _encode_query_state(query).to(device)
 
         with torch.no_grad():
             action, log_prob, value = policy.get_action(state, deterministic=True)
@@ -195,7 +241,10 @@ async def get_rlm_action(request_data: dict):
             "nexus_command": nexus_cmd,
             "confidence": float(torch.exp(log_prob)),
             "value_estimate": float(value),
+            "state_source": "query_hash_embedding",
         }
+    except HTTPException:
+        raise
     except Exception as e:
         log_event("RLM", f"Policy action failed: {e}", level="ERROR")
         return {"status": "error", "detail": str(e)}

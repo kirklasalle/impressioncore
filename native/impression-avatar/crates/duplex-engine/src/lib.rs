@@ -281,19 +281,120 @@ impl LiveVisemeClock {
 // 3. ZERO-DISK-I/O PERSISTENT `piper.exe --output_raw` -> WASAPI ENGINE
 // ============================================================================
 
+struct PiperProcess {
+    stdin: ChildStdin,
+    child: Child,
+    write_epoch: Arc<AtomicU64>,
+    cancelled: Arc<AtomicBool>,
+}
+
 pub struct PiperZeroDiskTts {
-    stdin: Arc<Mutex<Option<ChildStdin>>>,
-    _child: Arc<Mutex<Option<Child>>>,
+    piper_exe: PathBuf,
+    onnx_path: PathBuf,
+    job_guard: Arc<Win32KillOnCloseJob>,
+    media_bridge: Arc<MediaOrtBridge>,
+    process: Mutex<Option<PiperProcess>>,
+    dirty_barge_in: AtomicBool,
     pub voice_name: String,
     pub sample_rate: i32,
     active_epoch: Arc<AtomicU64>,
-    current_write_epoch: Arc<AtomicU64>,
 }
 
 impl PiperZeroDiskTts {
+    fn spawn_process(
+        piper_exe: &Path,
+        onnx_path: &Path,
+        job_guard: &Win32KillOnCloseJob,
+        media_bridge: Arc<MediaOrtBridge>,
+        active_epoch: Arc<AtomicU64>,
+    ) -> Result<PiperProcess, String> {
+        let mut child = Command::new(piper_exe)
+            .args([
+                "--model",
+                &onnx_path.to_string_lossy(),
+                "--output_raw",
+                "--quiet",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Failed spawning piper.exe: {e}"))?;
+
+        let _ = job_guard.assign_child(&child);
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "piper.exe stdin unavailable".to_string())?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "piper.exe stdout unavailable".to_string())?;
+
+        let write_epoch = Arc::new(AtomicU64::new(0));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let reader_active_epoch = Arc::clone(&active_epoch);
+        let reader_write_epoch = Arc::clone(&write_epoch);
+        let reader_cancelled = Arc::clone(&cancelled);
+
+        thread::Builder::new()
+            .name("piper-raw-pcm-pump".to_string())
+            .spawn(move || {
+                let mut byte_buf = [0u8; 4096];
+                let mut carry: Option<u8> = None;
+                let mut sample_vec = Vec::<i16>::with_capacity(2049);
+
+                while let Ok(n) = stdout.read(&mut byte_buf) {
+                    if n == 0 || reader_cancelled.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let slice = &byte_buf[..n];
+                    sample_vec.clear();
+                    let mut idx = 0usize;
+                    if let Some(prev) = carry.take() {
+                        sample_vec.push(i16::from_le_bytes([prev, slice[0]]));
+                        idx = 1;
+                    }
+                    while idx + 1 < slice.len() {
+                        sample_vec.push(i16::from_le_bytes([slice[idx], slice[idx + 1]]));
+                        idx += 2;
+                    }
+                    if idx < slice.len() {
+                        carry = Some(slice[idx]);
+                    }
+
+                    // Drop stale audio if this instance was cancelled or superseded by barge-in
+                    if reader_cancelled.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let write_ep = reader_write_epoch.load(Ordering::Acquire);
+                    let active_ep = reader_active_epoch.load(Ordering::Acquire);
+                    if write_ep == active_ep && !sample_vec.is_empty() {
+                        let _ = media_bridge.audio_out_queue_pcm16(&sample_vec);
+                    }
+                }
+            })
+            .map_err(|e| format!("Failed spawning piper stdout pump: {e}"))?;
+
+        Ok(PiperProcess {
+            stdin,
+            child,
+            write_epoch,
+            cancelled,
+        })
+    }
+
+    fn terminate_process(mut proc: PiperProcess) {
+        proc.cancelled.store(true, Ordering::Release);
+        drop(proc.stdin);
+        let _ = proc.child.kill();
+        let _ = proc.child.wait();
+    }
+
     pub fn discover_and_spawn(
         repo_root: &Path,
-        job_guard: &Win32KillOnCloseJob,
+        job_guard: Arc<Win32KillOnCloseJob>,
         media_bridge: Arc<MediaOrtBridge>,
         active_epoch: Arc<AtomicU64>,
     ) -> Result<Self, String> {
@@ -333,70 +434,13 @@ impl PiperZeroDiskTts {
             .unwrap_or(22_050) as i32;
 
         let _ = media_bridge.audio_out_open(sample_rate);
-
-        let mut child = Command::new(&piper_exe)
-            .args([
-                "--model",
-                &onnx_path.to_string_lossy(),
-                "--output_raw",
-                "--quiet",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| format!("Failed spawning piper.exe: {e}"))?;
-
-        let _ = job_guard.assign_child(&child);
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "piper.exe stdin unavailable".to_string())?;
-        let mut stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "piper.exe stdout unavailable".to_string())?;
-
-        let current_write_epoch = Arc::new(AtomicU64::new(0));
-        let reader_active_epoch = Arc::clone(&active_epoch);
-        let reader_write_epoch = Arc::clone(&current_write_epoch);
-
-        thread::Builder::new()
-            .name("piper-raw-pcm-pump".to_string())
-            .spawn(move || {
-                let mut byte_buf = [0u8; 4096];
-                let mut carry: Option<u8> = None;
-                let mut sample_vec = Vec::<i16>::with_capacity(2049);
-
-                while let Ok(n) = stdout.read(&mut byte_buf) {
-                    if n == 0 {
-                        break;
-                    }
-                    let slice = &byte_buf[..n];
-                    sample_vec.clear();
-                    let mut idx = 0usize;
-                    if let Some(prev) = carry.take() {
-                        sample_vec.push(i16::from_le_bytes([prev, slice[0]]));
-                        idx = 1;
-                    }
-                    while idx + 1 < slice.len() {
-                        sample_vec.push(i16::from_le_bytes([slice[idx], slice[idx + 1]]));
-                        idx += 2;
-                    }
-                    if idx < slice.len() {
-                        carry = Some(slice[idx]);
-                    }
-
-                    // Drop stale audio if user triggered barge-in after this clause started
-                    let write_ep = reader_write_epoch.load(Ordering::Acquire);
-                    let active_ep = reader_active_epoch.load(Ordering::Acquire);
-                    if write_ep == active_ep && !sample_vec.is_empty() {
-                        let _ = media_bridge.audio_out_queue_pcm16(&sample_vec);
-                    }
-                }
-            })
-            .map_err(|e| format!("Failed spawning piper stdout pump: {e}"))?;
+        let initial_proc = Self::spawn_process(
+            &piper_exe,
+            &onnx_path,
+            &job_guard,
+            Arc::clone(&media_bridge),
+            Arc::clone(&active_epoch),
+        )?;
 
         let voice_name = onnx_path
             .file_stem()
@@ -404,13 +448,22 @@ impl PiperZeroDiskTts {
             .unwrap_or_else(|| "piper_voice".to_string());
 
         Ok(Self {
-            stdin: Arc::new(Mutex::new(Some(stdin))),
-            _child: Arc::new(Mutex::new(Some(child))),
+            piper_exe,
+            onnx_path,
+            job_guard,
+            media_bridge,
+            process: Mutex::new(Some(initial_proc)),
+            dirty_barge_in: AtomicBool::new(false),
             voice_name,
             sample_rate,
             active_epoch,
-            current_write_epoch,
         })
+    }
+
+    /// Lock-free `<1 us` barge-in marker: forces a clean Piper respawn before the next clause
+    /// so unframed stdout bytes from an interrupted turn can never bleed into the new turn.
+    pub fn mark_barge_in(&self) {
+        self.dirty_barge_in.store(true, Ordering::Release);
     }
 
     pub fn synthesize_clause(&self, clause: &str, turn_epoch: u64) -> Result<(), String> {
@@ -426,16 +479,33 @@ impl PiperZeroDiskTts {
             return Ok(());
         }
 
-        self.current_write_epoch
-            .store(turn_epoch, Ordering::Release);
         let mut guard = self
-            .stdin
+            .process
             .lock()
-            .map_err(|_| "Piper stdin mutex poisoned".to_string())?;
-        if let Some(ref mut pipe) = *guard {
-            pipe.write_all(trimmed.as_bytes())
-                .and_then(|()| pipe.write_all(b"\n"))
-                .and_then(|()| pipe.flush())
+            .map_err(|_| "Piper process mutex poisoned".to_string())?;
+        if self.dirty_barge_in.swap(false, Ordering::AcqRel) || guard.is_none() {
+            if let Some(old) = guard.take() {
+                Self::terminate_process(old);
+            }
+            if self.active_epoch.load(Ordering::Acquire) != turn_epoch {
+                return Ok(());
+            }
+            let fresh = Self::spawn_process(
+                &self.piper_exe,
+                &self.onnx_path,
+                &self.job_guard,
+                Arc::clone(&self.media_bridge),
+                Arc::clone(&self.active_epoch),
+            )?;
+            *guard = Some(fresh);
+        }
+
+        if let Some(ref mut proc) = *guard {
+            proc.write_epoch.store(turn_epoch, Ordering::Release);
+            proc.stdin
+                .write_all(trimmed.as_bytes())
+                .and_then(|()| proc.stdin.write_all(b"\n"))
+                .and_then(|()| proc.stdin.flush())
                 .map_err(|e| format!("Piper stdin write failed: {e}"))?;
         }
         Ok(())
@@ -444,13 +514,9 @@ impl PiperZeroDiskTts {
 
 impl Drop for PiperZeroDiskTts {
     fn drop(&mut self) {
-        if let Ok(mut sin) = self.stdin.lock() {
-            *sin = None;
-        }
-        if let Ok(mut ch) = self._child.lock() {
-            if let Some(mut c) = ch.take() {
-                let _ = c.kill();
-                let _ = c.wait();
+        if let Ok(mut guard) = self.process.lock() {
+            if let Some(proc) = guard.take() {
+                Self::terminate_process(proc);
             }
         }
     }
@@ -528,6 +594,19 @@ pub fn call_confined_mcp_tool(
         .get("command")
         .and_then(Value::as_str)
         .unwrap_or("python");
+    let exe_name = Path::new(cmd_str)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if !matches!(
+        exe_name.as_str(),
+        "python" | "python.exe" | "python3" | "python3.exe" | "node" | "node.exe"
+    ) {
+        return Err(format!(
+            "Security confinement blocked non-allowlisted MCP executable: {cmd_str}"
+        ));
+    }
     let args_arr = srv
         .get("args")
         .and_then(Value::as_array)
@@ -537,7 +616,30 @@ pub fn call_confined_mcp_tool(
         .and_then(Value::as_str)
         .ok_or_else(|| "MCP server missing script path".to_string())?;
 
-    let cwd_opt = srv.get("cwd").and_then(Value::as_str).map(PathBuf::from);
+    let canon_repo = repo_root
+        .canonicalize()
+        .map_err(|e| format!("repo root canonicalize failed: {e}"))?;
+    let cwd_opt = match srv.get("cwd").and_then(Value::as_str) {
+        Some(raw_cwd) => {
+            let p = Path::new(raw_cwd);
+            let resolved = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                repo_root.join(p)
+            };
+            let canon_cwd = resolved
+                .canonicalize()
+                .map_err(|e| format!("MCP cwd invalid ({}): {e}", resolved.display()))?;
+            if !canon_cwd.starts_with(&mcp_root) && !canon_cwd.starts_with(&canon_repo) {
+                return Err(format!(
+                    "Security confinement blocked MCP cwd outside repo/.mcp: {}",
+                    canon_cwd.display()
+                ));
+            }
+            Some(canon_cwd)
+        }
+        None => None,
+    };
     let candidate_script = if Path::new(first_script).is_absolute() {
         PathBuf::from(first_script)
     } else if let Some(ref c) = cwd_opt {
@@ -574,10 +676,35 @@ pub fn call_confined_mcp_tool(
         .spawn()
         .map_err(|e| format!("MCP spawn failed: {e}"))?;
     let _ = job_guard.assign_child(&child);
+    let mut stdin = child.stdin.take().ok_or("MCP stdin missing")?;
+    let stdout = child.stdout.take().ok_or("MCP stdout missing")?;
+    let child_arc = Arc::new(Mutex::new(child));
+    let done = Arc::new(AtomicBool::new(false));
+    let timed_out = Arc::new(AtomicBool::new(false));
+
+    let wd_child = Arc::clone(&child_arc);
+    let wd_done = Arc::clone(&done);
+    let wd_timeout = Arc::clone(&timed_out);
+    let watchdog = thread::Builder::new()
+        .name("mcp-stdio-watchdog".to_string())
+        .spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < deadline {
+                if wd_done.load(Ordering::Acquire) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            if !wd_done.load(Ordering::Acquire) {
+                wd_timeout.store(true, Ordering::Release);
+                if let Ok(mut c) = wd_child.lock() {
+                    let _ = c.kill();
+                }
+            }
+        })
+        .ok();
 
     let result = (|| -> Result<String, String> {
-        let stdin = child.stdin.as_mut().ok_or("MCP stdin missing")?;
-        let stdout = child.stdout.take().ok_or("MCP stdout missing")?;
         let mut reader = BufReader::new(stdout);
 
         let init_req = json!({
@@ -587,7 +714,7 @@ pub fn call_confined_mcp_tool(
             "params": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": { "name": "impression-avatar-native", "version": "0.2.0" }
+                "clientInfo": { "name": "impression-avatar-native", "version": "1.2.1" }
             }
         });
         writeln!(stdin, "{init_req}").map_err(|e| e.to_string())?;
@@ -623,11 +750,21 @@ pub fn call_confined_mcp_tool(
             }
             line.clear();
         }
+        if timed_out.load(Ordering::Acquire) {
+            return Err("MCP tool call timed out after 15s".to_string());
+        }
         Err("MCP server closed stdout before tool response".to_string())
     })();
 
-    let _ = child.kill();
-    let _ = child.wait();
+    done.store(true, Ordering::Release);
+    drop(stdin);
+    if let Ok(mut c) = child_arc.lock() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    if let Some(wd) = watchdog {
+        let _ = wd.join();
+    }
     result
 }
 
@@ -658,6 +795,102 @@ pub fn is_llama_server_healthy() -> bool {
     };
     let head = String::from_utf8_lossy(&buf[..n]);
     head.contains("200 OK")
+}
+
+/// Validates HTTP/1.1 200 status and streams decoded SSE lines (handling both
+/// `Transfer-Encoding: chunked` across split chunk boundaries and identity bodies).
+pub fn read_http_sse_body<R, F>(reader: &mut R, mut on_line: F) -> Result<(), String>
+where
+    R: BufRead,
+    F: FnMut(&str) -> bool,
+{
+    let mut status_line = String::new();
+    let n = reader
+        .read_line(&mut status_line)
+        .map_err(|e| format!("HTTP status read failed: {e}"))?;
+    if n == 0 {
+        return Err("llama-server closed connection before HTTP status".to_string());
+    }
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if status_code != 200 {
+        return Err(format!("llama-server HTTP error: {}", status_line.trim()));
+    }
+
+    let mut is_chunked = false;
+    let mut header_line = String::new();
+    loop {
+        header_line.clear();
+        let hn = reader
+            .read_line(&mut header_line)
+            .map_err(|e| format!("HTTP header read failed: {e}"))?;
+        if hn == 0 || header_line == "\r\n" || header_line == "\n" {
+            break;
+        }
+        let lower = header_line.to_ascii_lowercase();
+        if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
+            is_chunked = true;
+        }
+    }
+
+    if !is_chunked {
+        let mut line = String::new();
+        while reader.read_line(&mut line).map_err(|e| e.to_string())? > 0 {
+            if !on_line(&line) {
+                break;
+            }
+            line.clear();
+        }
+        return Ok(());
+    }
+
+    let mut line_acc: Vec<u8> = Vec::with_capacity(512);
+    let mut size_line = String::new();
+    let mut chunk_buf: Vec<u8> = Vec::new();
+    let mut crlf = [0u8; 2];
+
+    loop {
+        size_line.clear();
+        let sn = reader
+            .read_line(&mut size_line)
+            .map_err(|e| format!("Chunk size read failed: {e}"))?;
+        if sn == 0 {
+            break;
+        }
+        let trimmed = size_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let hex_part = trimmed.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16)
+            .map_err(|_| format!("Malformed HTTP chunk size: {trimmed}"))?;
+        if chunk_len == 0 {
+            break;
+        }
+        chunk_buf.resize(chunk_len, 0);
+        reader
+            .read_exact(&mut chunk_buf)
+            .map_err(|e| format!("Chunk body read failed: {e}"))?;
+        let _ = reader.read_exact(&mut crlf);
+
+        line_acc.extend_from_slice(&chunk_buf);
+        while let Some(nl_pos) = line_acc.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = line_acc.drain(..=nl_pos).collect();
+            let text = String::from_utf8_lossy(&line_bytes);
+            if !on_line(&text) {
+                return Ok(());
+            }
+        }
+    }
+
+    if !line_acc.is_empty() {
+        let text = String::from_utf8_lossy(&line_acc);
+        let _ = on_line(&text);
+    }
+    Ok(())
 }
 
 // ============================================================================
@@ -815,8 +1048,8 @@ for candidate in ["tiny.en", "base.en", "tiny", "base", "small.en"]:
     except Exception as exc:
         last_err = str(exc)
 
-# 2. Online fallback if no local snapshot was cached yet
-if model is None:
+# 2. Online fallback ONLY when explicitly authorized via IMPRESSIONCORE_ALLOW_ONLINE_STT=1
+if model is None and os.environ.get("IMPRESSIONCORE_ALLOW_ONLINE_STT") == "1":
     os.environ.pop("HF_HUB_OFFLINE", None)
     for candidate in ["tiny.en", "tiny"]:
         try:
@@ -827,7 +1060,8 @@ if model is None:
             last_err = str(exc)
 
 if model is None:
-    print(json.dumps({"ready": False, "error": f"Whisper model load failed: {last_err[:160]}"}), flush=True)
+    hint = "" if os.environ.get("IMPRESSIONCORE_ALLOW_ONLINE_STT") == "1" else " (offline-only; set IMPRESSIONCORE_ALLOW_ONLINE_STT=1 to download)"
+    print(json.dumps({"ready": False, "error": f"Whisper model load failed{hint}: {last_err[:120]}"}), flush=True)
     sys.exit(1)
 
 print(json.dumps({"ready": True, "model": chosen_name}), flush=True)
@@ -959,7 +1193,7 @@ pub struct DuplexOrchestrator {
 impl DuplexOrchestrator {
     pub fn new(
         repo_root: PathBuf,
-        job_guard: &Win32KillOnCloseJob,
+        job_guard: Arc<Win32KillOnCloseJob>,
         media_bridge: Option<Arc<MediaOrtBridge>>,
     ) -> Self {
         let (ui_tx, ui_rx) = mpsc::channel();
@@ -968,7 +1202,7 @@ impl DuplexOrchestrator {
         let piper = media_bridge.as_ref().and_then(|mb| {
             PiperZeroDiskTts::discover_and_spawn(
                 &repo_root,
-                job_guard,
+                Arc::clone(&job_guard),
                 Arc::clone(mb),
                 Arc::clone(&active_epoch),
             )
@@ -981,7 +1215,7 @@ impl DuplexOrchestrator {
             .map(|mb| mb.preferred_wasapi_mic_index())
             .unwrap_or(-1);
 
-        let stt_tx = Self::spawn_optional_whisper_worker(&repo_root, ui_tx.clone());
+        let stt_tx = Self::spawn_optional_whisper_worker(&repo_root, job_guard, ui_tx.clone());
         let stt_status_label = if stt_tx.is_some() {
             "STANDBY (faster-whisper tiny.en)".to_string()
         } else {
@@ -1020,6 +1254,7 @@ impl DuplexOrchestrator {
 
     fn spawn_optional_whisper_worker(
         repo_root: &Path,
+        job_guard: Arc<Win32KillOnCloseJob>,
         ui_tx: mpsc::Sender<DuplexUiEvent>,
     ) -> Option<mpsc::Sender<SttWorkerCmd>> {
         let py_candidates = [
@@ -1050,6 +1285,7 @@ impl DuplexOrchestrator {
                             .spawn()
                         {
                             Ok(mut c) => {
+                                let _ = job_guard.assign_child(&c);
                                 if let (Some(sin), Some(sout)) = (c.stdin.take(), c.stdout.take()) {
                                     let mut rdr = BufReader::new(sout);
                                     let mut ready_line = String::new();
@@ -1076,10 +1312,12 @@ impl DuplexOrchestrator {
                                                     label: format!("ERROR: {err}"),
                                                 });
                                                 let _ = c.kill();
+                                                let _ = c.wait();
                                             }
                                         }
                                     } else {
                                         let _ = c.kill();
+                                        let _ = c.wait();
                                     }
                                 }
                             }
@@ -1132,6 +1370,7 @@ impl DuplexOrchestrator {
                 }
                 if let Some((mut c, _, _)) = child_opt {
                     let _ = c.kill();
+                    let _ = c.wait();
                 }
             })
             .ok()?;
@@ -1157,6 +1396,9 @@ impl DuplexOrchestrator {
             return;
         }
         let epoch = self.active_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Some(ref p) = self.piper {
+            p.mark_barge_in();
+        }
         if let Some(ref mb) = self.media_bridge {
             mb.audio_out_flush_barge_in();
         }
@@ -1255,6 +1497,9 @@ impl DuplexOrchestrator {
     /// Immediate `<2 ms` Full-Duplex Barge-In: aborts active LLM SSE stream, drops in-flight Piper PCM, flushes WASAPI speaker buffer, and resets visemes.
     pub fn trigger_barge_in(&mut self, reason: &str) {
         self.active_epoch.fetch_add(1, Ordering::AcqRel);
+        if let Some(ref p) = self.piper {
+            p.mark_barge_in();
+        }
         if let Some(ref mb) = self.media_bridge {
             mb.audio_out_flush_barge_in();
         }
@@ -1336,6 +1581,8 @@ impl DuplexOrchestrator {
                 "8081",
                 "--ctx-size",
                 "4096",
+                "--parallel",
+                "1",
                 "--cache-type-k",
                 "q8_0",
                 "--cache-type-v",
@@ -1395,6 +1642,9 @@ impl DuplexOrchestrator {
 
         // Barge-in any previous assistant speech before starting new turn
         let turn_epoch = self.active_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Some(ref p) = self.piper {
+            p.mark_barge_in();
+        }
         if let Some(ref mb) = self.media_bridge {
             mb.audio_out_flush_barge_in();
         }
@@ -1488,21 +1738,19 @@ impl DuplexOrchestrator {
                 let mut splitter = ClauseSplitter::default();
                 let mut full_reply = String::new();
                 let mut ttft_ms: Option<u64> = None;
-                let mut line = String::new();
+                let mut barge_aborted = false;
 
-                while let Ok(n) = reader.read_line(&mut line) {
-                    if n == 0 {
-                        break;
-                    }
+                let sse_res = read_http_sse_body(&mut reader, |line| {
                     if active_ep.load(Ordering::Acquire) != turn_epoch {
                         let _ = stream.shutdown(Shutdown::Both);
-                        return;
+                        barge_aborted = true;
+                        return false;
                     }
                     let trimmed = line.trim();
                     if let Some(rest) = trimmed.strip_prefix("data:") {
                         let payload = rest.trim();
                         if payload == "[DONE]" {
-                            break;
+                            return false;
                         }
                         if let Ok(v) = serde_json::from_str::<Value>(payload) {
                             let delta = v
@@ -1527,7 +1775,8 @@ impl DuplexOrchestrator {
                                     for clause in splitter.push(&clean) {
                                         if active_ep.load(Ordering::Acquire) != turn_epoch {
                                             let _ = stream.shutdown(Shutdown::Both);
-                                            return;
+                                            barge_aborted = true;
+                                            return false;
                                         }
                                         if let Some(ref p) = piper_opt {
                                             let _ = p.synthesize_clause(&clause, turn_epoch);
@@ -1541,10 +1790,15 @@ impl DuplexOrchestrator {
                             }
                         }
                     }
-                    line.clear();
+                    true
+                });
+                if let Err(err) = sse_res {
+                    if !barge_aborted && active_ep.load(Ordering::Acquire) == turn_epoch {
+                        let _ = tx.send(DuplexUiEvent::Error(err));
+                        return;
+                    }
                 }
-
-                if active_ep.load(Ordering::Acquire) != turn_epoch {
+                if barge_aborted || active_ep.load(Ordering::Acquire) != turn_epoch {
                     return;
                 }
 
@@ -1575,6 +1829,10 @@ impl DuplexOrchestrator {
                 if !trimmed_reply.is_empty() {
                     if let Ok(mut h) = hist_arc.lock() {
                         h.push((clean_prompt, trimmed_reply.clone()));
+                        if h.len() > 32 {
+                            let excess = h.len() - 32;
+                            h.drain(..excess);
+                        }
                     }
                 }
                 let _ = tx.send(DuplexUiEvent::TurnComplete {
@@ -1703,5 +1961,42 @@ mod tests {
         assert!(evs2
             .iter()
             .any(|e| matches!(e, VadOutcome::UtteranceComplete(_))));
+    }
+
+    #[test]
+    fn http_sse_reader_decodes_chunked_encoding_across_split_boundaries() {
+        let sse1 = "data: {\"choices\":[{\"delta\":{\"content\":\"Hel";
+        let sse2 = "lo\"}}]}\n\ndata: [DONE]\n\n";
+        let raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            sse1.len(),
+            sse1,
+            sse2.len(),
+            sse2
+        );
+        let mut cursor = std::io::Cursor::new(raw.into_bytes());
+        let mut lines = Vec::new();
+        read_http_sse_body(&mut cursor, |line| {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                lines.push(trimmed.to_string());
+            }
+            true
+        })
+        .expect("chunked SSE decode should succeed");
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            lines[0],
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}"
+        );
+        assert_eq!(lines[1], "data: [DONE]");
+    }
+
+    #[test]
+    fn http_sse_reader_rejects_non_200_status() {
+        let raw = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n";
+        let mut cursor = std::io::Cursor::new(&raw[..]);
+        let err = read_http_sse_body(&mut cursor, |_| true).unwrap_err();
+        assert!(err.contains("503"));
     }
 }

@@ -34,15 +34,23 @@ jobs:
                 src/core/config/cors_config.py
                 src/core/config/runtime_mode_config.py
                 src/core/quantization/
+                src/core/utils/safe_load.py
                 src/interfaces/runtime_access.py
+                src/interfaces/routes/identity.py
                 src/interfaces/routes/rlm.py
+                src/interfaces/web/routes/builder_views.py
                 src/interfaces/web/routes/workbench.py
                 src/interfaces/web/routes/workbench_runtime.py
+                src/tools/calculator_tool.py
                 src/tests/core/test_immediate_blockers.py
                 src/tests/core/test_phase2_phase3_hardening.py
                 src/tests/core/test_runtime_access.py
                 src/tests/core/test_workbench.py
                 src/tests/core/test_offering_presets.py
+                src/tests/core/test_golive_v121_hardening.py
+                src/tests/core/test_safe_load.py
+                src/tests/core/test_part_a_audit_hardening.py
+                src/tests/core/test_golive_v121_hardening.py
 
             - name: Ruff format check (strict ratchet)
               run: >
@@ -59,6 +67,7 @@ jobs:
                 src/tests/core/test_runtime_access.py
                 src/tests/core/test_workbench.py
                 src/tests/core/test_offering_presets.py
+                src/tests/core/test_golive_v121_hardening.py
 
             - name: Ruff legacy baseline (advisory)
               run: ruff check src/ agent0core/ --statistics || true
@@ -127,7 +136,7 @@ jobs:
             - name: Check for wildcard CORS
               run: |
                   echo "Checking for allow_origins=['*'] in active source..."
-                  if grep -rn 'allow_origins=\["\\*"\]' src/ agent0core/ \
+                  if grep -rnF 'allow_origins=["*"]' src/ agent0core/ \
                      --include='*.py' \
                      --exclude-dir=deployment \
                      --exclude-dir=archive; then
@@ -136,17 +145,21 @@ jobs:
                   fi
                   echo "No wildcard CORS found — OK"
 
-            - name: Check for unsafe torch.load
+            - name: Check for unsafe torch.load in hardened security & route paths
               run: |
-                  echo "Checking for torch.load without weights_only in core paths..."
-                  UNSAFE=$(grep -rn 'torch\.load(' src/core/ src/inference/ src/services/ \
-                    --include='*.py' \
-                    --exclude-dir=archive \
-                    --exclude-dir=deployment | \
-                    grep -v 'weights_only' | \
+                  echo "Checking for unsafe torch.load in hardened security/route paths..."
+                  UNSAFE=$(grep -rn 'torch\.load(' \
+                    src/core/utils/safe_load.py \
+                    src/interfaces/routes/ \
+                    src/training/rlm/policy_network.py \
+                    agent0core/core/tools/training_tool.py \
+                    --include='*.py' | \
+                    grep -v 'weights_only=True' | \
+                    grep -v 'weights_only=weights_only' | \
                     grep -v '# noqa' || true)
                   if [ -n "$UNSAFE" ]; then
                     echo "$UNSAFE"
-                    echo "::warning::Found torch.load calls without weights_only in critical paths"
+                    echo "::error::Found unsafe torch.load without weights_only=True in critical route/tool paths!"
+                    exit 1
                   fi
-                  echo "Security check complete"
+                  echo "Critical torch.load paths verified — OK"

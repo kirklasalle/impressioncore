@@ -241,7 +241,7 @@ class MultimodalPipeline:
               # Load weights if provided or search for available weights
             if self.model_path and Path(self.model_path).exists():
                 self.logger.info(f"Loading weights from {self.model_path}")
-                checkpoint = torch.load(self.model_path, map_location=self.device)
+                checkpoint = torch.load(self.model_path, map_location=self.device, weights_only=True)
                 self.model.load_state_dict(checkpoint['model_state_dict'])
             else:
                 # Try to find available trained weights
@@ -257,7 +257,7 @@ class MultimodalPipeline:
                     if Path(weight_path).exists():
                         try:
                             self.logger.info(f"Found weights at {weight_path}, attempting to load...")
-                            checkpoint = torch.load(weight_path, map_location=self.device)
+                            checkpoint = torch.load(weight_path, map_location=self.device, weights_only=True)
                             
                             # Handle different checkpoint formats
                             if isinstance(checkpoint, dict):

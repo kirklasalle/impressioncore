@@ -4,12 +4,28 @@ search.py
 Author: Kirk LaSalle
 """
 
+import ipaddress
 import logging
+import socket
 from typing import List, Dict, Any, Optional
+from urllib.parse import urlparse
 import aiohttp
 from duckduckgo_search import DDGS
 
 logger = logging.getLogger("web-search-mcp.search")
+
+
+def _validate_public_url(url: str) -> None:
+    parsed = urlparse((url or "").strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError(f"Disallowed URL: {url!r}")
+    host = parsed.hostname
+    if host.lower() in {"localhost", "localhost.localdomain"} or host.lower().endswith(".local"):
+        raise ValueError(f"Disallowed local hostname: {host!r}")
+    for info in socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM):
+        ip = ipaddress.ip_address(info[4][0])
+        if not ip.is_global:
+            raise ValueError(f"SSRF blocked non-public IP {ip} for {host!r}")
 
 async def perform_search(
     query: str, 
@@ -79,10 +95,12 @@ async def fetch_page_content(url: str) -> Optional[str]:
         HTML content of the page or None if failed
     """
     try:
+        _validate_public_url(url)
         async with aiohttp.ClientSession() as session:
-            async with session.get(url, timeout=10) as response:
+            async with session.get(url, timeout=10, allow_redirects=False) as response:
                 if response.status == 200:
-                    return await response.text()
+                    raw = await response.content.read(2 * 1024 * 1024)
+                    return raw.decode("utf-8", errors="replace")
                 else:
                     logger.warning(f"Failed to fetch {url}: Status {response.status}")
                     return None

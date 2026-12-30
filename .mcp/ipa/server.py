@@ -230,8 +230,6 @@ class UltimateSearchEngine:
         try:
             # Create SSL context
             ssl_context = ssl.create_default_context()
-            ssl_context.check_hostname = False
-            ssl_context.verify_mode = ssl.CERT_NONE
             
             # Make actual HTTP request to Google
             req = urllib.request.Request(search_url, headers=headers)
@@ -369,8 +367,6 @@ class UltimateSearchEngine:
         try:
             req = urllib.request.Request(search_url, headers=headers)
             ssl_context = ssl.create_default_context()
-            ssl_context.check_hostname = False
-            ssl_context.verify_mode = ssl.CERT_NONE
             
             with urllib.request.urlopen(req, context=ssl_context, timeout=10) as response:
                 if response.getcode() == 200:
@@ -439,8 +435,6 @@ class UltimateSearchEngine:
         try:
             req = urllib.request.Request(search_url, headers=headers)
             ssl_context = ssl.create_default_context()
-            ssl_context.check_hostname = False
-            ssl_context.verify_mode = ssl.CERT_NONE
             
             with urllib.request.urlopen(req, context=ssl_context, timeout=10) as response:
                 if response.getcode() == 200:
@@ -616,8 +610,6 @@ class UltimateSearchEngine:
             
             req = urllib.request.Request(search_url, headers=headers)
             ssl_context = ssl.create_default_context()
-            ssl_context.check_hostname = False
-            ssl_context.verify_mode = ssl.CERT_NONE
             
             with urllib.request.urlopen(req, context=ssl_context, timeout=10) as response:
                 if response.getcode() == 200:

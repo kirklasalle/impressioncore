@@ -132,25 +132,67 @@ float ComputeDepthReliefRmsMm(const uint16_t* depthD13P3, uint32_t width, uint32
     const uint32_t y0 = height / 4;
     const uint32_t y1 = (height * 3) / 4;
 
-    double sumZ = 0.0;
-    double sumZ2 = 0.0;
+    // Pass 1: compute centroid (meanX, meanY, meanZ) over valid depth samples [400..4000] mm
+    double sumX = 0.0, sumY = 0.0, sumZ = 0.0;
     uint32_t count = 0;
     for (uint32_t y = y0; y < y1; y += 2) {
         const uint16_t* row = depthD13P3 + (y * width);
         for (uint32_t x = x0; x < x1; x += 2) {
             const uint16_t mm = static_cast<uint16_t>(row[x] >> 3);
             if (mm >= 400 && mm <= 4000) {
-                const double z = static_cast<double>(mm);
-                sumZ += z;
-                sumZ2 += z * z;
+                sumX += static_cast<double>(x);
+                sumY += static_cast<double>(y);
+                sumZ += static_cast<double>(mm);
                 ++count;
             }
         }
     }
     if (count < 24) return 0.0f;
-    const double mean = sumZ / static_cast<double>(count);
-    const double variance = std::max(0.0, (sumZ2 / static_cast<double>(count)) - (mean * mean));
-    return static_cast<float>(std::sqrt(variance));
+    const double meanX = sumX / static_cast<double>(count);
+    const double meanY = sumY / static_cast<double>(count);
+    const double meanZ = sumZ / static_cast<double>(count);
+
+    // Pass 2: OLS best-fit plane w = a*u + b*v (rejects flat AND arbitrarily tilted screens)
+    double suu = 0.0, svv = 0.0, suv = 0.0, suw = 0.0, svw = 0.0;
+    for (uint32_t y = y0; y < y1; y += 2) {
+        const uint16_t* row = depthD13P3 + (y * width);
+        const double v = static_cast<double>(y) - meanY;
+        for (uint32_t x = x0; x < x1; x += 2) {
+            const uint16_t mm = static_cast<uint16_t>(row[x] >> 3);
+            if (mm >= 400 && mm <= 4000) {
+                const double u = static_cast<double>(x) - meanX;
+                const double w = static_cast<double>(mm) - meanZ;
+                suu += u * u;
+                svv += v * v;
+                suv += u * v;
+                suw += u * w;
+                svw += v * w;
+            }
+        }
+    }
+    const double det = suu * svv - suv * suv;
+    double a = 0.0, b = 0.0;
+    if (det > 1e-6) {
+        a = (svv * suw - suv * svw) / det;
+        b = (suu * svw - suv * suw) / det;
+    }
+
+    // Pass 3: compute RMS plane-residual relief in mm
+    double sumRes2 = 0.0;
+    for (uint32_t y = y0; y < y1; y += 2) {
+        const uint16_t* row = depthD13P3 + (y * width);
+        const double v = static_cast<double>(y) - meanY;
+        for (uint32_t x = x0; x < x1; x += 2) {
+            const uint16_t mm = static_cast<uint16_t>(row[x] >> 3);
+            if (mm >= 400 && mm <= 4000) {
+                const double u = static_cast<double>(x) - meanX;
+                const double w = static_cast<double>(mm) - meanZ;
+                const double res = w - (a * u + b * v);
+                sumRes2 += res * res;
+            }
+        }
+    }
+    return static_cast<float>(std::sqrt(std::max(0.0, sumRes2 / static_cast<double>(count))));
 }
 
 } // namespace
@@ -837,6 +879,9 @@ extern "C" KB_API int NativeSensorGetCount(int32_t* outCount) {
     return 0;
 }
 
+static DWORD g_OwnedSensorComThreadId = 0;
+static bool g_OwnedSensorComInitialized = false;
+
 static void NativeSensorCloseLocked() {
     {
         std::lock_guard<std::mutex> audioLock(g_AudioMutex);
@@ -856,6 +901,11 @@ static void NativeSensorCloseLocked() {
     g_NativeSkeletonEnabled = false;
     g_LatestColorBgra.clear();
     g_LatestDepthD13P3.clear();
+    if (g_OwnedSensorComInitialized && GetCurrentThreadId() == g_OwnedSensorComThreadId) {
+        CoUninitialize();
+        g_OwnedSensorComInitialized = false;
+        g_OwnedSensorComThreadId = 0;
+    }
 }
 
 extern "C" KB_API void NativeSensorClose(void) {
@@ -951,6 +1001,8 @@ extern "C" KB_API int NativeSensorOpen(
     // Enable Skeleton strictly on pSensor COM instance
     g_NativeSkeletonEnabled = SUCCEEDED(pSensor->NuiSkeletonTrackingEnable(nullptr, 0));
     g_pOwnedSensor = pSensor;
+    g_OwnedSensorComInitialized = uninitCom;
+    g_OwnedSensorComThreadId = uninitCom ? GetCurrentThreadId() : 0;
 
     g_LatestColorBgra.assign(static_cast<size_t>(g_NativeColorWidth) * g_NativeColorHeight * 4, 0);
     g_LatestDepthD13P3.assign(static_cast<size_t>(g_NativeDepthWidth) * g_NativeDepthHeight, 0);

@@ -152,38 +152,27 @@ void FreeActivateList(IMFActivate** ppDevices, UINT32 count) {
 }
 
 // ============================================================================
-// MEDIA FOUNDATION UVC CAMERA STATE
+// MEDIA FOUNDATION UVC CAMERA STATE (DEDICATED WORKER THREAD — ZERO STA UB)
 // ============================================================================
 
-std::mutex g_UvcMutex;
-IMFSourceReader* g_pReader = nullptr;
-IMFMediaSource* g_pSource = nullptr;
+std::mutex g_UvcLifecycleMutex;
+std::mutex g_UvcFrameMutex;
+std::thread g_UvcThread;
+std::atomic<bool> g_UvcRunning{ false };
 int32_t g_UvcWidth = 0;
 int32_t g_UvcHeight = 0;
-int32_t g_UvcStride = 0;
-bool g_UvcBottomUp = false;
 std::vector<uint8_t> g_LatestUvcBgra;
 uint64_t g_LatestUvcTs = 0;
 
-void CloseUvcLocked() {
-    if (g_pReader) {
-        g_pReader->Release();
-        g_pReader = nullptr;
-    }
-    if (g_pSource) {
-        g_pSource->Shutdown();
-        g_pSource->Release();
-        g_pSource = nullptr;
-    }
-    g_UvcWidth = 0;
-    g_UvcHeight = 0;
-    g_UvcStride = 0;
-    g_UvcBottomUp = false;
-    g_LatestUvcBgra.clear();
-    g_LatestUvcTs = 0;
-}
-
-HRESULT ConfigureRgb32Output(IMFSourceReader* pReader, int32_t prefW, int32_t prefH) {
+HRESULT ConfigureRgb32Output(
+    IMFSourceReader* pReader,
+    int32_t prefW,
+    int32_t prefH,
+    int32_t& outW,
+    int32_t& outH,
+    int32_t& outStride,
+    bool& outBottomUp
+) {
     IMFMediaType* pType = nullptr;
     HRESULT hr = MFCreateMediaType(&pType);
     if (FAILED(hr)) return hr;
@@ -216,12 +205,134 @@ HRESULT ConfigureRgb32Output(IMFSourceReader* pReader, int32_t prefW, int32_t pr
     pActual->Release();
 
     if (w == 0 || h == 0) return E_FAIL;
-    g_UvcWidth = static_cast<int32_t>(w);
-    g_UvcHeight = static_cast<int32_t>(h);
-    g_UvcBottomUp = (stride < 0);
-    g_UvcStride = static_cast<int32_t>(std::abs(stride));
-    g_LatestUvcBgra.assign(static_cast<size_t>(g_UvcWidth) * g_UvcHeight * 4, 0);
+    outW = static_cast<int32_t>(w);
+    outH = static_cast<int32_t>(h);
+    outBottomUp = (stride < 0);
+    outStride = static_cast<int32_t>(std::abs(stride));
     return S_OK;
+}
+
+void UvcCaptureWorker(int32_t cameraIndex, int32_t prefW, int32_t prefH, std::atomic<int>* initResult) {
+    HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+
+    IMFActivate** ppDevices = nullptr;
+    UINT32 count = 0;
+    HRESULT hr = EnumVideoCaptureDevices(&ppDevices, &count);
+    if (FAILED(hr)) {
+        if (SUCCEEDED(hrCom)) CoUninitialize();
+        initResult->store(static_cast<int>(hr), std::memory_order_release);
+        return;
+    }
+    if (static_cast<UINT32>(cameraIndex) >= count) {
+        FreeActivateList(ppDevices, count);
+        if (SUCCEEDED(hrCom)) CoUninitialize();
+        initResult->store(-2, std::memory_order_release);
+        return;
+    }
+
+    IMFMediaSource* pSource = nullptr;
+    hr = ppDevices[cameraIndex]->ActivateObject(IID_PPV_ARGS(&pSource));
+    FreeActivateList(ppDevices, count);
+    if (FAILED(hr) || !pSource) {
+        if (SUCCEEDED(hrCom)) CoUninitialize();
+        initResult->store(static_cast<int>(FAILED(hr) ? hr : E_FAIL), std::memory_order_release);
+        return;
+    }
+
+    IMFAttributes* pReaderAttr = nullptr;
+    hr = MFCreateAttributes(&pReaderAttr, 2);
+    if (SUCCEEDED(hr)) {
+        pReaderAttr->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+        pReaderAttr->SetUINT32(MF_READWRITE_DISABLE_CONVERTERS, FALSE);
+    }
+
+    IMFSourceReader* pReader = nullptr;
+    hr = MFCreateSourceReaderFromMediaSource(pSource, pReaderAttr, &pReader);
+    if (pReaderAttr) pReaderAttr->Release();
+    if (FAILED(hr) || !pReader) {
+        pSource->Shutdown();
+        pSource->Release();
+        if (SUCCEEDED(hrCom)) CoUninitialize();
+        initResult->store(static_cast<int>(FAILED(hr) ? hr : E_FAIL), std::memory_order_release);
+        return;
+    }
+
+    int32_t w = 0, h = 0, stride = 0;
+    bool bottomUp = false;
+    hr = ConfigureRgb32Output(
+        pReader,
+        prefW > 0 ? prefW : 640,
+        prefH > 0 ? prefH : 480,
+        w, h, stride, bottomUp
+    );
+    if (FAILED(hr)) {
+        pReader->Release();
+        pSource->Shutdown();
+        pSource->Release();
+        if (SUCCEEDED(hrCom)) CoUninitialize();
+        initResult->store(static_cast<int>(hr), std::memory_order_release);
+        return;
+    }
+
+    const size_t frameBytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4;
+    std::vector<uint8_t> scratch(frameBytes, 0);
+    {
+        std::lock_guard<std::mutex> flock(g_UvcFrameMutex);
+        g_UvcWidth = w;
+        g_UvcHeight = h;
+        g_LatestUvcBgra.assign(frameBytes, 0);
+        g_LatestUvcTs = 0;
+    }
+
+    initResult->store(0, std::memory_order_release);
+
+    while (g_UvcRunning.load(std::memory_order_acquire)) {
+        DWORD streamIdx = 0;
+        DWORD flags = 0;
+        LONGLONG llTime = 0;
+        IMFSample* pSample = nullptr;
+        hr = pReader->ReadSample(
+            static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
+            0, &streamIdx, &flags, &llTime, &pSample
+        );
+        if (SUCCEEDED(hr) && pSample) {
+            IMFMediaBuffer* pBuf = nullptr;
+            if (SUCCEEDED(pSample->ConvertToContiguousBuffer(&pBuf)) && pBuf) {
+                BYTE* pRaw = nullptr;
+                DWORD maxLen = 0, curLen = 0;
+                if (SUCCEEDED(pBuf->Lock(&pRaw, &maxLen, &curLen)) && pRaw) {
+                    const size_t rowBytes = static_cast<size_t>(w) * 4;
+                    if (curLen >= static_cast<DWORD>(h * stride)) {
+                        for (int32_t y = 0; y < h; ++y) {
+                            const int32_t srcRow = bottomUp ? (h - 1 - y) : y;
+                            std::memcpy(
+                                scratch.data() + static_cast<size_t>(y) * rowBytes,
+                                pRaw + static_cast<size_t>(srcRow) * stride,
+                                rowBytes
+                            );
+                        }
+                        for (size_t idx = 3; idx < frameBytes; idx += 4) {
+                            scratch[idx] = 255;
+                        }
+                        std::lock_guard<std::mutex> flock(g_UvcFrameMutex);
+                        g_LatestUvcBgra.swap(scratch);
+                        if (scratch.size() != frameBytes) scratch.resize(frameBytes);
+                        g_LatestUvcTs = QueryMicroseconds();
+                    }
+                    pBuf->Unlock();
+                }
+                pBuf->Release();
+            }
+            pSample->Release();
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        }
+    }
+
+    pReader->Release();
+    pSource->Shutdown();
+    pSource->Release();
+    if (SUCCEEDED(hrCom)) CoUninitialize();
 }
 
 // ============================================================================
@@ -263,6 +374,7 @@ void SetOrtErrorLocked(const char* prefix, OrtStatus* status) {
 std::mutex g_OutLifecycleMutex;
 std::mutex g_OutQueueMutex;
 std::deque<int16_t> g_OutPcmQueue;
+constexpr size_t MAX_OUT_PCM_SAMPLES = 48000 * 30; // 30s hard cap against unbounded queue growth
 std::thread g_OutThread;
 std::atomic<bool> g_OutRunning{ false };
 std::atomic<bool> g_OutFlushRequested{ false };
@@ -664,60 +776,49 @@ extern "C" ICMO_API int UvcGetCameraNameUtf8(int32_t cameraIndex, char* outNameU
 }
 
 extern "C" ICMO_API void UvcCloseCamera(void) {
-    ScopedComApartment com;
-    std::lock_guard<std::mutex> lock(g_UvcMutex);
-    CloseUvcLocked();
+    std::lock_guard<std::mutex> lock(g_UvcLifecycleMutex);
+    g_UvcRunning.store(false, std::memory_order_release);
+    if (g_UvcThread.joinable()) {
+        g_UvcThread.join();
+    }
+    std::lock_guard<std::mutex> flock(g_UvcFrameMutex);
+    g_UvcWidth = 0;
+    g_UvcHeight = 0;
+    g_LatestUvcBgra.clear();
+    g_LatestUvcTs = 0;
 }
 
 extern "C" ICMO_API int UvcIsCameraOpen(void) {
-    std::lock_guard<std::mutex> lock(g_UvcMutex);
-    return (g_pReader != nullptr) ? 1 : 0;
+    return g_UvcRunning.load(std::memory_order_acquire) ? 1 : 0;
 }
 
 extern "C" ICMO_API int UvcOpenCamera(int32_t cameraIndex, int32_t preferredWidth, int32_t preferredHeight) {
     if (cameraIndex < 0) return -1;
-    ScopedComApartment com;
-    std::lock_guard<std::mutex> lock(g_UvcMutex);
-    CloseUvcLocked();
-
-    IMFActivate** ppDevices = nullptr;
-    UINT32 count = 0;
-    HRESULT hr = EnumVideoCaptureDevices(&ppDevices, &count);
-    if (FAILED(hr)) return static_cast<int>(hr);
-    if (static_cast<UINT32>(cameraIndex) >= count) {
-        FreeActivateList(ppDevices, count);
-        return -2;
+    std::lock_guard<std::mutex> lock(g_UvcLifecycleMutex);
+    g_UvcRunning.store(false, std::memory_order_release);
+    if (g_UvcThread.joinable()) {
+        g_UvcThread.join();
+    }
+    {
+        std::lock_guard<std::mutex> flock(g_UvcFrameMutex);
+        g_UvcWidth = 0;
+        g_UvcHeight = 0;
+        g_LatestUvcBgra.clear();
+        g_LatestUvcTs = 0;
     }
 
-    IMFMediaSource* pSource = nullptr;
-    hr = ppDevices[cameraIndex]->ActivateObject(IID_PPV_ARGS(&pSource));
-    FreeActivateList(ppDevices, count);
-    if (FAILED(hr) || !pSource) return static_cast<int>(FAILED(hr) ? hr : E_FAIL);
-
-    IMFAttributes* pReaderAttr = nullptr;
-    hr = MFCreateAttributes(&pReaderAttr, 2);
-    if (SUCCEEDED(hr)) {
-        pReaderAttr->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
-        pReaderAttr->SetUINT32(MF_READWRITE_DISABLE_CONVERTERS, FALSE);
+    g_UvcRunning.store(true, std::memory_order_release);
+    std::atomic<int> initState{ 999 };
+    g_UvcThread = std::thread(UvcCaptureWorker, cameraIndex, preferredWidth, preferredHeight, &initState);
+    while (initState.load(std::memory_order_acquire) == 999) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-
-    IMFSourceReader* pReader = nullptr;
-    hr = MFCreateSourceReaderFromMediaSource(pSource, pReaderAttr, &pReader);
-    if (pReaderAttr) pReaderAttr->Release();
-    if (FAILED(hr) || !pReader) {
-        pSource->Shutdown();
-        pSource->Release();
-        return static_cast<int>(FAILED(hr) ? hr : E_FAIL);
+    const int rc = initState.load(std::memory_order_acquire);
+    if (rc != 0) {
+        g_UvcRunning.store(false, std::memory_order_release);
+        if (g_UvcThread.joinable()) g_UvcThread.join();
     }
-
-    g_pSource = pSource;
-    g_pReader = pReader;
-    hr = ConfigureRgb32Output(pReader, preferredWidth > 0 ? preferredWidth : 640, preferredHeight > 0 ? preferredHeight : 480);
-    if (FAILED(hr)) {
-        CloseUvcLocked();
-        return static_cast<int>(hr);
-    }
-    return 0;
+    return rc;
 }
 
 extern "C" ICMO_API int UvcPollFrameBGRA(
@@ -728,57 +829,15 @@ extern "C" ICMO_API int UvcPollFrameBGRA(
     uint64_t* outTimestampUs
 ) {
     if (!outBgra || maxBytes <= 0) return -1;
-    ScopedComApartment com;
-    std::lock_guard<std::mutex> lock(g_UvcMutex);
-    if (!g_pReader || g_UvcWidth <= 0 || g_UvcHeight <= 0) return -2;
+    if (!g_UvcRunning.load(std::memory_order_acquire)) return -2;
 
-    const size_t frameBytes = static_cast<size_t>(g_UvcWidth) * g_UvcHeight * 4;
-    if (static_cast<size_t>(maxBytes) < frameBytes) return -3;
-
-    DWORD streamIdx = 0;
-    DWORD flags = 0;
-    LONGLONG llTime = 0;
-    IMFSample* pSample = nullptr;
-
-    HRESULT hr = g_pReader->ReadSample(
-        static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
-        0,
-        &streamIdx,
-        &flags,
-        &llTime,
-        &pSample
-    );
-    if (SUCCEEDED(hr) && pSample) {
-        IMFMediaBuffer* pBuf = nullptr;
-        if (SUCCEEDED(pSample->ConvertToContiguousBuffer(&pBuf)) && pBuf) {
-            BYTE* pRaw = nullptr;
-            DWORD maxLen = 0;
-            DWORD curLen = 0;
-            if (SUCCEEDED(pBuf->Lock(&pRaw, &maxLen, &curLen)) && pRaw) {
-                const size_t rowBytes = static_cast<size_t>(g_UvcWidth) * 4;
-                if (curLen >= static_cast<DWORD>(g_UvcHeight * g_UvcStride)) {
-                    for (int32_t y = 0; y < g_UvcHeight; ++y) {
-                        const int32_t srcRow = g_UvcBottomUp ? (g_UvcHeight - 1 - y) : y;
-                        std::memcpy(
-                            g_LatestUvcBgra.data() + static_cast<size_t>(y) * rowBytes,
-                            pRaw + static_cast<size_t>(srcRow) * g_UvcStride,
-                            rowBytes
-                        );
-                    }
-                    uint8_t* px = g_LatestUvcBgra.data();
-                    for (size_t idx = 3; idx < frameBytes; idx += 4) {
-                        px[idx] = 255;
-                    }
-                    g_LatestUvcTs = QueryMicroseconds();
-                }
-                pBuf->Unlock();
-            }
-            pBuf->Release();
-        }
-        pSample->Release();
-    }
-
+    std::lock_guard<std::mutex> flock(g_UvcFrameMutex);
+    if (g_UvcWidth <= 0 || g_UvcHeight <= 0) return -2;
     if (g_LatestUvcTs == 0) return 0;
+
+    const size_t frameBytes = static_cast<size_t>(g_UvcWidth) * static_cast<size_t>(g_UvcHeight) * 4;
+    if (static_cast<size_t>(maxBytes) < frameBytes || g_LatestUvcBgra.size() < frameBytes) return -3;
+
     std::memcpy(outBgra, g_LatestUvcBgra.data(), frameBytes);
     if (outWidth) *outWidth = g_UvcWidth;
     if (outHeight) *outHeight = g_UvcHeight;
@@ -799,28 +858,43 @@ extern "C" ICMO_API int UvcAnalyzeFaceAndBlendshapesBGRA(
     outAnalysis->struct_size = sizeof(UvcRgbAnalysisV1);
     outAnalysis->head_pose[5] = 1.0f;
 
+    // Law-8 skin-tone-neutral foreground luminance & structure detector (zero chromatic skin-color bias)
+    auto pixelLuma = [&](int x, int y) -> int {
+        const uint8_t* p = bgra + static_cast<size_t>(y) * strideBytes + static_cast<size_t>(x) * 4;
+        return (299 * p[2] + 587 * p[1] + 114 * p[0]) / 1000;
+    };
+
+    double bgSum = 0.0;
+    int bgCount = 0;
+    for (int x = 0; x < width; x += 4) {
+        bgSum += pixelLuma(x, 2) + pixelLuma(x, height - 3);
+        bgCount += 2;
+    }
+    for (int y = 0; y < height; y += 4) {
+        bgSum += pixelLuma(2, y) + pixelLuma(width - 3, y);
+        bgCount += 2;
+    }
+    const double bgLuma = (bgCount > 0) ? (bgSum / bgCount) : 128.0;
+
     double sumX = 0.0;
     double sumY = 0.0;
-    int skinCount = 0;
+    int fgCount = 0;
     int minX = width;
     int minY = height;
     int maxX = 0;
     int maxY = 0;
 
     for (int y = height / 10; y < (height * 9) / 10; y += 4) {
-        const uint8_t* row = bgra + static_cast<size_t>(y) * strideBytes;
         for (int x = width / 8; x < (width * 7) / 8; x += 4) {
-            const int b = row[x * 4 + 0];
-            const int g = row[x * 4 + 1];
-            const int r = row[x * 4 + 2];
-            const int luma = (299 * r + 587 * g + 114 * b) / 1000;
-            const int cb = 128 + ((-169 * r - 331 * g + 500 * b) / 1000);
-            const int cr = 128 + ((500 * r - 419 * g - 81 * b) / 1000);
+            const int luma = pixelLuma(x, y);
+            const int gx = std::abs(pixelLuma(std::min(width - 1, x + 2), y) - pixelLuma(std::max(0, x - 2), y));
+            const int gy = std::abs(pixelLuma(x, std::min(height - 1, y + 2)) - pixelLuma(x, std::max(0, y - 2)));
+            const double bgDiff = std::abs(static_cast<double>(luma) - bgLuma);
 
-            if (luma > 35 && cb >= 77 && cb <= 129 && cr >= 133 && cr <= 175 && r > g && r > b) {
+            if (bgDiff >= 22.0 || (gx + gy) >= 18) {
                 sumX += x;
                 sumY += y;
-                ++skinCount;
+                ++fgCount;
                 minX = std::min(minX, x);
                 minY = std::min(minY, y);
                 maxX = std::max(maxX, x);
@@ -835,10 +909,10 @@ extern "C" ICMO_API int UvcAnalyzeFaceAndBlendshapesBGRA(
     int fh = (height * 2) / 3;
     bool detected = false;
 
-    if (skinCount >= 36 && (maxX - minX) >= 32 && (maxY - minY) >= 32) {
+    if (fgCount >= 36 && (maxX - minX) >= 32 && (maxY - minY) >= 32) {
         detected = true;
-        const double cx = sumX / skinCount;
-        const double cy = sumY / skinCount;
+        const double cx = sumX / fgCount;
+        const double cy = sumY / fgCount;
         fw = std::clamp(static_cast<int>((maxX - minX) * 1.05), 48, (width * 3) / 4);
         fh = std::clamp(static_cast<int>(fw * 1.22), 56, (height * 4) / 5);
         fx = std::clamp(static_cast<int>(cx - fw * 0.5), 0, width - fw);
@@ -966,16 +1040,17 @@ extern "C" ICMO_API int OrtBridgeInit(const wchar_t* pszOrtDllPath) {
         return -1;
     }
 
-    std::wstring dllPath(pszOrtDllPath);
-    const size_t slashPos = dllPath.find_last_of(L"\\/");
-    if (slashPos != std::wstring::npos) {
-        const std::wstring dir = dllPath.substr(0, slashPos);
-        SetDllDirectoryW(dir.c_str());
-    }
-
-    g_hOrtModule = LoadLibraryW(pszOrtDllPath);
+    // Avoid mutating process-global DLL search directory; load relative dependencies strictly from ORT DLL dir
+    g_hOrtModule = LoadLibraryExW(
+        pszOrtDllPath,
+        nullptr,
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+    );
     if (!g_hOrtModule) {
-        g_OrtLastError = "LoadLibraryW failed for onnxruntime.dll";
+        g_hOrtModule = LoadLibraryW(pszOrtDllPath);
+    }
+    if (!g_hOrtModule) {
+        g_OrtLastError = "LoadLibraryExW failed for onnxruntime.dll";
         return -2;
     }
 
@@ -1023,13 +1098,21 @@ extern "C" ICMO_API int OrtBridgeInit(const wchar_t* pszOrtDllPath) {
 }
 
 extern "C" ICMO_API const char* OrtBridgeGetVersion(void) {
-    std::lock_guard<std::mutex> lock(g_OrtMutex);
-    return g_OrtVersionStr.c_str();
+    thread_local std::string t_VersionCopy;
+    {
+        std::lock_guard<std::mutex> lock(g_OrtMutex);
+        t_VersionCopy = g_OrtVersionStr;
+    }
+    return t_VersionCopy.c_str();
 }
 
 extern "C" ICMO_API const char* OrtBridgeGetLastError(void) {
-    std::lock_guard<std::mutex> lock(g_OrtMutex);
-    return g_OrtLastError.c_str();
+    thread_local std::string t_ErrorCopy;
+    {
+        std::lock_guard<std::mutex> lock(g_OrtMutex);
+        t_ErrorCopy = g_OrtLastError;
+    }
+    return t_ErrorCopy.c_str();
 }
 
 extern "C" ICMO_API int OrtBridgeCreateSession(
@@ -1123,7 +1206,18 @@ extern "C" ICMO_API int OrtBridgeRunFloat32(
     int64_t maxOutputElements,
     int64_t* outActualElements
 ) {
-    if (!inputData || !inputShape || inputRank <= 0 || inputElementCount <= 0 || !outputData || maxOutputElements <= 0) {
+    if (!inputData || !inputShape || inputRank <= 0 || inputRank > 8 || inputElementCount <= 0 || !outputData || maxOutputElements <= 0) {
+        return -1;
+    }
+    // Validate inputShape dimensions multiply cleanly to inputElementCount (prevent OOB tensor read)
+    int64_t expectedInputElems = 1;
+    for (int32_t d = 0; d < inputRank; ++d) {
+        if (inputShape[d] <= 0 || inputShape[d] > (INT64_MAX / expectedInputElems)) {
+            return -1;
+        }
+        expectedInputElems *= inputShape[d];
+    }
+    if (expectedInputElems != inputElementCount) {
         return -1;
     }
     std::lock_guard<std::mutex> lock(g_OrtMutex);
@@ -1168,6 +1262,15 @@ extern "C" ICMO_API int OrtBridgeRunFloat32(
         g_pOrt->ReleaseValue(outputTensor);
         SetOrtErrorLocked("GetTensorTypeAndShape", st);
         return -6;
+    }
+
+    ONNXTensorElementDataType outElemType = ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
+    st = g_pOrt->GetTensorElementType(shapeInfo, &outElemType);
+    if (st || outElemType != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
+        g_pOrt->ReleaseTensorTypeAndShapeInfo(shapeInfo);
+        g_pOrt->ReleaseValue(outputTensor);
+        SetOrtErrorLocked("Output tensor element type is not float32", st);
+        return -10;
     }
 
     size_t elemCount = 0;
@@ -1256,7 +1359,15 @@ extern "C" ICMO_API int AudioOutQueuePcm16(const int16_t* samples, int32_t sampl
         if (rc != 0) return rc;
     }
     std::lock_guard<std::mutex> qlock(g_OutQueueMutex);
-    g_OutPcmQueue.insert(g_OutPcmQueue.end(), samples, samples + sampleCount);
+    const size_t incoming = static_cast<size_t>(sampleCount);
+    if (incoming >= MAX_OUT_PCM_SAMPLES) {
+        g_OutPcmQueue.assign(samples + (incoming - MAX_OUT_PCM_SAMPLES), samples + incoming);
+    } else {
+        while (g_OutPcmQueue.size() + incoming > MAX_OUT_PCM_SAMPLES) {
+            g_OutPcmQueue.pop_front();
+        }
+        g_OutPcmQueue.insert(g_OutPcmQueue.end(), samples, samples + sampleCount);
+    }
     return sampleCount;
 }
 

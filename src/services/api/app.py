@@ -69,10 +69,14 @@ app = FastAPI(
     redoc_url="/redoc"
 )
 
-# Add CORS middleware
+# Add auth and centralized CORS middleware
+from src.core.config.cors_config import get_allowed_origins
+from src.interfaces.runtime_access import RuntimeAccessMiddleware
+
+app.add_middleware(RuntimeAccessMiddleware, key_provider=lambda: os.environ.get("IMPRESSIONCORE_API_KEY", "").strip() or None)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Configure appropriately for production
+    allow_origins=get_allowed_origins(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -318,8 +322,8 @@ async def internal_error_handler(request, exc):
 if __name__ == "__main__":
     uvicorn.run(
         "app:app",
-        host="0.0.0.0",
-        port=8000,
-        reload=True,
+        host=os.environ.get("IMPRESSIONCORE_API_HOST", "127.0.0.1"),
+        port=int(os.environ.get("IMPRESSIONCORE_API_PORT", "8000")),
+        reload=False,
         log_level="info"
     )

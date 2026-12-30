@@ -171,6 +171,14 @@ class LlamaCppSupervisor:
             raise FileNotFoundError(f"Model file not found: {model_path}")
         model_path = str(resolved_model)
 
+        if draft_model_path:
+            resolved_draft = Path(draft_model_path).resolve(strict=False)
+            if not resolved_draft.is_relative_to(base_dir):
+                raise ValueError(f"Draft model path outside allowed models directory: {draft_model_path}")
+            if not resolved_draft.exists():
+                raise FileNotFoundError(f"Draft model file not found: {draft_model_path}")
+            draft_model_path = str(resolved_draft)
+
         ctx_size = ctx_size or self.default_context
 
         with self._lock:

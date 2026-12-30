@@ -39,6 +39,8 @@ Next gates: certified native B1/B2 execution and B3 reference dimensions, real h
 
 > **Standalone Native Rust + C++20 60 FPS Living Avatar (`v1.1.0` — December 29, 2026):** Added 100% standalone native executable [`bin/impression-avatar.exe`](launch_native_avatar.bat) (launched via [`launch_native_avatar.bat`](launch_native_avatar.bat), zero Python/Node/browser overhead in the real-time loop, scratch/Cargo pinned to `G:\ImpressionCore_Runtime`). Combines `wgpu` Vulkan FP32 + `egui` (**Desktop Studio** + **`F11` Borderless DWM Transparent Companion Overlay**) with C++20 `bin/kinect_bridge_enhanced.dll` v3 (Xbox 360 Kinect v1 RGB-D + 4-mic hardware-AEC 16 kHz PCM) & `bin/ic_media_ort_bridge.dll` v2 (any universal UVC RGB camera + CPU `onnxruntime.dll` 512-D ArcFace / 256-D WeSpeaker biometrics + Win32 WASAPI `< 2 ms` barge-in audio), zero-disk `piper.exe --output_raw` -> WASAPI viseme lip-sync, `Qwen3-1.7B-Q4_K_M` CUDA SSE streaming, and `SAFE_LLM_NEXUS_COMMANDS` / `.mcp` JSON-RPC 2.0 tool dispatch. See [`LIVING_AVATAR_RUN_AND_TEST_GUIDE.md`](docs/user/LIVING_AVATAR_RUN_AND_TEST_GUIDE.md).
 
+> **Go-Live Production Hardening Release (`v1.2.1` — December 30, 2026):** Full 4-phase security, native FFI/renderer, and neural correctness hardening across Flask Builder (`SEC-01`/`SEC-03`/`ARCH-01` isolated blueprints + default-deny auth + path confinement), fail-closed `weights_only=True` checkpoint loading (`SEC-02`), hardened `/v1/identity/*` MFA & visual liveness (`SEC-04`), loopback/CORS lockdown & SSRF/TLS/AST-sandbox hardening across `src/services/` and `.mcp/` (`SEC-05`–`SEC-11`), C++20 COM/UAF/OLS-depth/skin-tone-neutral UVC & Rust chunked-SSE/barge-in/zero-alloc `wgpu` slot caching (`CORR-01`–`CORR-04`, `PERF-01`), unified B3 attention + `O(T)` incremental KV cache + calibrated `3.16B` `B3Config3B` + unbiased cached TurboQuant QJL + Pascal `sm_61` gating (`CORR-05`/`CORR-06`/`PERF-02`/`HW-02`), and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md). See [`CHANGELOG.md`](CHANGELOG.md).
+
 ## 🌟 **Project Overview**
 
 ImpressionCore represents a **paradigm-shifting breakthrough** in AI democratization, making professional-grade AI training accessible on consumer hardware valued at $150–250. Through documented **world-first achievements** beginning in 2025 and accelerating through 2026, ImpressionCore has fundamentally transformed how AI models are designed, distilled, trained, served, and governed — evolving from a knowledge distillation framework into a full **brain-inspired, multimodal, agentic AI platform**.
@@ -137,7 +139,7 @@ ImpressionCore standardizes on four canonical model tiers alongside the C1 Triad
 
 ### **Canonical Model Matrix**
 
-> **Reference Preset Note:** The table below documents the canonical architectural target matrix. Currently registered UI offering defaults in [`src/core/config/presets.py`](src/core/config/presets.py) carry larger reference dimensions (`hiddenSize` 768 / 832 / 3072 / 4096) and are marked `unavailable` (`b1_39m`, `b2_50m`) or `reference_only` (`b3_504m`, `b3_3b`) in the Workbench until certified native adapters exist.
+> **Reference Preset Note:** Offering defaults in [`src/core/config/presets.py`](src/core/config/presets.py) are calibrated to their parameter tiers (`b1_39m` / `b2_50m` use Pascal `sm_61`-safe FP32 without FlashAttention-2; `b3_504m` / `b3_3b` target Ampere+ `sm_80+` cloud GPUs such as Colab/GCP Spot L4 and are hardware-gated via `resolve_hardware_precision_and_attention()`). Native Workbench execution marks `b1_39m`/`b2_50m` `unavailable` and `b3_504m`/`b3_3b` `reference_only` until certified native adapters exist.
 
 | Model Tier | Parameters | Hidden Dim | Layers | Heads | Context Window | Max Seq Len | Target Hardware | Primary Use Case |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -389,7 +391,8 @@ python src/dev_tools/exercise_builder_site.py
 | **[🏗️ Model Developer Guide](docs/developer/model_developer_guide.md)** | Architectural specs, mathematical formulations, and PyTorch implementations |
 | **[🔬 2026 Models Deep Audit & Roadmap](docs/analysis_reports/impressioncore_models_deep_audit_and_roadmap_2026.md)** | Comprehensive audit of B1, B2, B3, C1, GGUF quantization, and roadmap |
 | **[📜 Permanent Active Directives](Permanent_Active_Directives.txt)** | Authoritative 10 Laws for Intelligent Systems by Kirk LaSalle |
-| **[🤝 Sacred Covenant](COPILOT_SACRED_COVENANT.md)** | Copilot and developer covenant for truth, safety, and non-repudiation |
+| **[🤝 Sacred Covenant](docs/Sacred_Covenant_Compliance_Framework.md)** | Copilot and developer covenant for truth, safety, and non-repudiation |
+| **[⚖️ Third-Party Notices](THIRD_PARTY_NOTICES.md)** | MIT, Apache-2.0, CC0 MakeHuman, OpenAvatarStudio, and dependency attributions |
 | **[🗺️ Architecture Blueprint](docs/developer/ARCHITECTURE.md)** | Full system architecture and MCP ecosystem specifications |
 | **[📋 Changelog](CHANGELOG.md)** | Complete release history and version tracking |
 
@@ -417,4 +420,4 @@ copies or substantial portions of the Software.
 ---
 
 **ImpressionCore: Democratizing AI, One GPU at a Time™**  
-*Founded by Kirk LaSalle — Version 1.0.11 — Canonical 2026 Release*
+*Founded by Kirk LaSalle — Version 1.2.1 — Canonical 2026 Release*

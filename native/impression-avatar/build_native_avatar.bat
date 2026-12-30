@@ -4,11 +4,12 @@ REM Strictly pins CARGO_HOME, CARGO_TARGET_DIR, TEMP, RUSTC, and RUSTDOC to prev
 
 setlocal EnableExtensions
 cd /d "%~dp0"
+for %%I in ("%~dp0..\..") do set "REPO_ROOT=%%~fI"
 
 if exist "G:\" (
     set "RUNTIME_ROOT=G:\ImpressionCore_Runtime"
 ) else (
-    set "RUNTIME_ROOT=d:\Projects\impressioncore\.runtime_scratch"
+    set "RUNTIME_ROOT=%REPO_ROOT%\.runtime_scratch"
 )
 
 if not exist "%RUNTIME_ROOT%\cargo_home" mkdir "%RUNTIME_ROOT%\cargo_home"
@@ -40,6 +41,7 @@ if %ERRORLEVEL% NEQ 0 (
     exit /b %ERRORLEVEL%
 )
 
-copy /Y "%CARGO_TARGET_DIR%\release\impression-avatar.exe" "d:\Projects\impressioncore\bin\impression-avatar.exe" >nul
-echo [NATIVE-BUILD] SUCCESS! Standalone executable installed at: d:\Projects\impressioncore\bin\impression-avatar.exe
+if not exist "%REPO_ROOT%\bin" mkdir "%REPO_ROOT%\bin"
+copy /Y "%CARGO_TARGET_DIR%\release\impression-avatar.exe" "%REPO_ROOT%\bin\impression-avatar.exe" >nul
+echo [NATIVE-BUILD] SUCCESS! Standalone executable installed at: %REPO_ROOT%\bin\impression-avatar.exe
 exit /b 0

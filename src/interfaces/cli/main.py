@@ -390,12 +390,13 @@ def main():
         return handle_detokenize(args, api)
     elif args.command == "build":
         # Call build_cli_automation.py from scripts/automation directory
+        import subprocess
         logger.info("Starting build process for impressioncore-b1...")
         build_script = os.path.abspath(os.path.join(os.path.dirname(__file__), '../scripts/automation/build_cli_automation.py'))
         build_cmd = [sys.executable, build_script]
         if args.config:
             build_cmd += ["--config", args.config]
-        result = os.system(' '.join([f'"{c}"' if ' ' in c else c for c in build_cmd]))
+        result = subprocess.run(build_cmd, shell=False, check=False).returncode
         if result == 0:
             print("Build completed successfully.")
         else:
@@ -403,12 +404,13 @@ def main():
         return result
     elif args.command == "train":
         # Call src/training/train_impressioncore_b1.py
+        import subprocess
         logger.info("Starting training process for impressioncore-b1...")
         train_script = os.path.abspath(os.path.join(os.path.dirname(__file__), '../training/train_impressioncore_b1.py'))
         train_cmd = [sys.executable, train_script]
         if args.config:
             train_cmd += ["--config", args.config]
-        result = os.system(' '.join([f'"{c}"' if ' ' in c else c for c in train_cmd]))
+        result = subprocess.run(train_cmd, shell=False, check=False).returncode
         if result == 0:
             print("Training completed successfully.")
         else:

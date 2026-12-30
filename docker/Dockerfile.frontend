@@ -20,6 +20,9 @@ COPY ${CLIENT_DIR}/package.json ${CLIENT_DIR}/package-lock.json ./
 RUN npm ci
 
 COPY ${CLIENT_DIR}/ ./
+RUN chown -R node:node /app
+
+USER node
 
 EXPOSE 3000 5173
 

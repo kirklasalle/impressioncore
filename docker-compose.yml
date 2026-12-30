@@ -42,11 +42,12 @@ services:
     container_name: impressioncore-builder-api
     command: ["python", "src/interfaces/web/server.py"]
     ports:
-      - "5000:5000"
+      - "127.0.0.1:5000:5000"
     environment:
+      - IMPRESSIONCORE_BUILDER_HOST=0.0.0.0
       - IMPRESSIONCORE_API_KEY=${IMPRESSIONCORE_API_KEY:-}
-      - IMPRESSIONCORE_ALLOWED_ORIGINS=${IMPRESSIONCORE_ALLOWED_ORIGINS:-http://localhost:3000}
-      - FLASK_SECRET_KEY=${FLASK_SECRET_KEY:-impressioncore-secret}
+      - IMPRESSIONCORE_ALLOWED_ORIGINS=${IMPRESSIONCORE_ALLOWED_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+      - FLASK_SECRET_KEY=${FLASK_SECRET_KEY:-}
       - IMPRESSIONCORE_FORCE_CPU=${IMPRESSIONCORE_FORCE_CPU:-0}
     volumes:
       - impressioncore-data:/data
@@ -71,10 +72,12 @@ services:
     container_name: impressioncore-runtime-api
     command: ["python", "src/interfaces/triad_api.py"]
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     environment:
+      - IMPRESSIONCORE_RUNTIME_HOST=0.0.0.0
       - IMPRESSIONCORE_API_KEY=${IMPRESSIONCORE_API_KEY:-}
-      - IMPRESSIONCORE_ALLOWED_ORIGINS=${IMPRESSIONCORE_ALLOWED_ORIGINS:-http://localhost:5173}
+      - IMPRESSIONCORE_VAULT_PASSPHRASE=${IMPRESSIONCORE_VAULT_PASSPHRASE:-}
+      - IMPRESSIONCORE_ALLOWED_ORIGINS=${IMPRESSIONCORE_ALLOWED_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
       - AGENT0CORE_LLM_BACKEND=${AGENT0CORE_LLM_BACKEND:-ollama}
       - AGENT0CORE_DEBUG=${AGENT0CORE_DEBUG:-0}
       - IMPRESSIONCORE_FORCE_CPU=${IMPRESSIONCORE_FORCE_CPU:-0}
@@ -102,7 +105,7 @@ services:
     image: impressioncore-builder-frontend:latest
     container_name: impressioncore-builder-frontend
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     environment:
       - VITE_API_BASE_URL=http://localhost:5000
     depends_on:
@@ -121,7 +124,7 @@ services:
     image: impressioncore-runtime-frontend:latest
     container_name: impressioncore-runtime-frontend
     ports:
-      - "5173:5173"
+      - "127.0.0.1:5173:5173"
     environment:
       - VITE_API_BASE_URL=http://localhost:8000
     depends_on:

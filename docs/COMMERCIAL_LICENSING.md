@@ -49,6 +49,8 @@ To sustain open-source development and hardware democratization without restrict
 
 ## 2. Tier 2: Commercial & Enterprise Tier (C1 Colossus & Forward)
 
+> **Scope Clarification:** Everything distributed inside this open-source repository (`impressioncore` B-Series, Builder, Agent0Core, MCP suite, and native Living Avatar runtime) is licensed under **Tier 1 (MIT License)** — see [`LICENSE`](../LICENSE) and [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md). Tier 2 commercial terms apply strictly to separate, out-of-tree commercial foundation models and enterprise distributions (C1 Colossus / ImpressionCore-S1), subject to formal commercial agreements reviewed by legal counsel.
+
 ### Covered Assets:
 - **C-Series Models:** **C1 Colossus**, **C1 Triad Enterprise**, and all future commercial foundation models.
 - **ImpressionCore-S1:** The forthcoming Sovereign AI Operating System.
@@ -71,4 +73,4 @@ For commercial licensing agreements, custom enterprise model distillation, or C1
 
 * **Lead Architect:** Kirk LaSalle  
 * **Project Repository:** [https://github.com/kirklasalle/impressioncore](https://github.com/kirklasalle/impressioncore)  
-* **Official Portal:** [docs/public_html/index.html](file:///d:/Projects/impressioncore/docs/public_html/index.html)
+* **Official Portal:** [docs/public_html/index.html](public_html/index.html)

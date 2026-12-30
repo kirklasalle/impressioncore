@@ -343,6 +343,7 @@ def _allowed_local_roots():
     if current_app.config.get("TESTING"):
         with contextlib.suppress(RuntimeError):
             roots.append(get_temp_dir())
+        roots.append(root("projects").resolve().parent)
         for env_var in ("PYTEST_DEBUG_TEMPROOT", "TEMP", "TMP", "TMPDIR"):
             if os.environ.get(env_var):
                 roots.append(Path(os.environ[env_var]).resolve())

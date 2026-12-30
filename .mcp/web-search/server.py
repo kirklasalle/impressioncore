@@ -7,15 +7,72 @@
 
 
 import asyncio
+import ipaddress
 import json
 import logging
 import os
+import socket
 import sys
 import time
 from typing import Dict, List, Optional, Any, Union
 from urllib.parse import urlparse, urljoin
 from pathlib import Path
 import traceback
+
+_MAX_FETCH_BYTES = 2 * 1024 * 1024  # 2 MiB hard response cap
+
+
+def _validate_public_http_url(url: str) -> str:
+    """Reject non-HTTP(S) schemes and loopback/private/link-local/metadata IPs (SSRF defense)."""
+    parsed = urlparse((url or "").strip())
+    if parsed.scheme not in {"http", "https"}:
+        raise ValueError(f"Disallowed URL scheme: {parsed.scheme!r}")
+    host = parsed.hostname
+    if not host:
+        raise ValueError("URL is missing a hostname")
+    if host.lower() in {"localhost", "localhost.localdomain"} or host.lower().endswith(".local"):
+        raise ValueError(f"Disallowed local hostname: {host!r}")
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise ValueError(f"DNS resolution failed for {host!r}: {exc}") from exc
+    if not infos:
+        raise ValueError(f"No IP addresses resolved for {host!r}")
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if not ip.is_global:
+            raise ValueError(f"SSRF blocked non-public IP {ip} for host {host!r}")
+    return url
+
+
+def _safe_http_get(url: str, headers: Dict[str, str], timeout: int = 10, max_redirects: int = 3):
+    """Fetch a validated public HTTP(S) URL with per-hop SSRF redirect validation and byte cap."""
+    current_url = url
+    for _ in range(max_redirects + 1):
+        _validate_public_http_url(current_url)
+        resp = requests.get(current_url, headers=headers, timeout=timeout, allow_redirects=False, stream=True)
+        if resp.is_redirect or resp.is_permanent_redirect:
+            loc = resp.headers.get("Location")
+            resp.close()
+            if not loc:
+                raise ValueError("Redirect missing Location header")
+            current_url = urljoin(current_url, loc)
+            continue
+        chunks = []
+        total = 0
+        try:
+            for chunk in resp.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > _MAX_FETCH_BYTES:
+                    raise ValueError("Response exceeds 2 MiB safety cap")
+                chunks.append(chunk)
+        finally:
+            resp.close()
+        resp._content = b"".join(chunks)
+        return resp
+    raise ValueError("Too many redirects")
 
 # Chronology loader (shared)
 try:
@@ -271,7 +328,7 @@ def fetch_webpage(url: str, extract_content: bool = True) -> str:
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
         }
         
-        response = requests.get(url, headers=headers, timeout=10)
+        response = _safe_http_get(url, headers=headers, timeout=10)
         response.raise_for_status()
         
         if extract_content:
@@ -437,7 +494,7 @@ def bulk_url_fetch(urls: List[str], max_urls: int = 5) -> str:
                     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
                 }
                 
-                response = requests.get(url, headers=headers, timeout=10)
+                response = _safe_http_get(url, headers=headers, timeout=10)
                 response.raise_for_status()
                 
                 content_data = extract_page_content(response.text, url)

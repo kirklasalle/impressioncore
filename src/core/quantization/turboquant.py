@@ -92,16 +92,17 @@ class CompressedTensor:
     original_dtype: torch.dtype
     bits: int
     bit_packed: bool = False
+    qjl_norms: torch.Tensor | None = None  # per-vector residual L2 norms (float16) for unbiased QJL
 
     def actual_bytes(self) -> int:
         """Actual allocated tensor storage in bytes across codes, scales, offsets, and QJL."""
         code_bytes = self.codes.numel() * self.codes.element_size()
         param_bytes = (
-            self.scales.numel() * self.scales.element_size()
-            + self.offsets.numel() * self.offsets.element_size()
+            self.scales.numel() * self.scales.element_size() + self.offsets.numel() * self.offsets.element_size()
         )
         qjl_bytes = self.qjl_signs.numel() * self.qjl_signs.element_size() if self.qjl_signs is not None else 0
-        return code_bytes + param_bytes + qjl_bytes
+        norm_bytes = self.qjl_norms.numel() * self.qjl_norms.element_size() if self.qjl_norms is not None else 0
+        return code_bytes + param_bytes + qjl_bytes + norm_bytes
 
     def numel_compressed(self) -> int:
         """Compressed storage in bytes (exact allocated bytes when `bit_packed=True`)."""
@@ -110,14 +111,16 @@ class CompressedTensor:
         code_bytes = math.ceil(self.codes.numel() * self.bits / 8)
         param_bytes = (self.scales.numel() + self.offsets.numel()) * self.scales.element_size()
         qjl_bytes = math.ceil(self.qjl_signs.numel() / 8) if self.qjl_signs is not None else 0
-        return code_bytes + param_bytes + qjl_bytes
+        norm_bytes = self.qjl_norms.numel() * self.qjl_norms.element_size() if self.qjl_norms is not None else 0
+        return code_bytes + param_bytes + qjl_bytes + norm_bytes
 
     def numel_original(self) -> int:
-        """Original tensor storage in bytes (assumes FP16)."""
+        """Original tensor storage in bytes computed from actual `original_dtype` element width."""
         total_elements = 1
         for s in self.original_shape:
             total_elements *= s
-        return total_elements * 2  # FP16 = 2 bytes
+        elem_bytes = torch.empty((), dtype=self.original_dtype).element_size()
+        return total_elements * elem_bytes
 
     @property
     def compression_ratio(self) -> float:
@@ -138,17 +141,28 @@ class RandomRotation(nn.Module):
     efficient per-coordinate scalar quantization.
     """
 
+    _MAX_CACHE_ENTRIES = 64
+
     def __init__(self, dim: int, rotation_type: str = "hadamard"):
         super().__init__()
         self.dim = dim
         self.rotation_type = rotation_type
+        self._signs_cache: dict[tuple[int, int, str], torch.Tensor] = {}
+        self._ortho_cache: dict[tuple[int, int, str, torch.dtype], torch.Tensor] = {}
 
     def _generate_signs(self, seed: int, dim: int, device: torch.device) -> torch.Tensor:
-        """Generate deterministic random ±1 sign vector from seed."""
+        """Generate and cache deterministic random ±1 sign vector from seed."""
+        key = (int(seed), int(dim), str(device))
+        cached = self._signs_cache.get(key)
+        if cached is not None:
+            return cached
         gen = torch.Generator(device="cpu")
         gen.manual_seed(seed)
-        signs = torch.randint(0, 2, (dim,), generator=gen, dtype=torch.float32) * 2 - 1
-        return signs.to(device)
+        signs = (torch.randint(0, 2, (dim,), generator=gen, dtype=torch.float32) * 2 - 1).to(device)
+        if len(self._signs_cache) >= self._MAX_CACHE_ENTRIES:
+            self._signs_cache.clear()
+        self._signs_cache[key] = signs
+        return signs
 
     def _hadamard_transform(self, x: torch.Tensor) -> torch.Tensor:
         """Fast Walsh-Hadamard transform in O(n log n).
@@ -180,15 +194,22 @@ class RandomRotation(nn.Module):
         return x
 
     def _random_orthogonal(self, seed: int, dim: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
-        """Generate a random orthogonal matrix via QR decomposition."""
+        """Generate and cache a random orthogonal matrix via QR decomposition."""
+        key = (int(seed), int(dim), str(device), dtype)
+        cached = self._ortho_cache.get(key)
+        if cached is not None:
+            return cached
         gen = torch.Generator(device="cpu")
         gen.manual_seed(seed)
         random_matrix = torch.randn(dim, dim, generator=gen, dtype=torch.float32)
         q, r = torch.linalg.qr(random_matrix)
         # Ensure proper rotation (det = +1) by flipping sign of columns where diagonal of R is negative
         d = torch.diag(r)
-        q = q * torch.sign(d).unsqueeze(0)
-        return q.to(device=device, dtype=dtype)
+        q = (q * torch.sign(d).unsqueeze(0)).to(device=device, dtype=dtype)
+        if len(self._ortho_cache) >= self._MAX_CACHE_ENTRIES:
+            self._ortho_cache.clear()
+        self._ortho_cache[key] = q
+        return q
 
     def rotate(self, x: torch.Tensor, seed: int) -> torch.Tensor:
         """Apply random rotation to the last dimension of x."""
@@ -349,53 +370,50 @@ class QJLResidualCorrector(nn.Module):
     accuracy preservation for attention computations.
     """
 
+    _MAX_CACHE_ENTRIES = 64
+
     def __init__(self, dim: int):
         super().__init__()
         self.dim = dim
+        self._proj_cache: dict[tuple[int, int, str], torch.Tensor] = {}
 
     def _generate_projection(self, seed: int, dim: int, device: torch.device) -> torch.Tensor:
-        """Generate a random ±1/sqrt(dim) projection matrix."""
+        """Generate and cache a random ±1/sqrt(dim) Rademacher projection matrix."""
+        key = (int(seed), int(dim), str(device))
+        cached = self._proj_cache.get(key)
+        if cached is not None:
+            return cached
         gen = torch.Generator(device="cpu")
         gen.manual_seed(seed + 999_999)  # Offset from rotation seed
         # Rademacher random matrix: ±1 entries, scaled by 1/sqrt(dim)
         signs = torch.randint(0, 2, (dim, dim), generator=gen, dtype=torch.float32) * 2 - 1
-        return (signs / math.sqrt(dim)).to(device)
+        proj = (signs / math.sqrt(dim)).to(device)
+        if len(self._proj_cache) >= self._MAX_CACHE_ENTRIES:
+            self._proj_cache.clear()
+        self._proj_cache[key] = proj
+        return proj
 
     def encode(self, residual: torch.Tensor, seed: int) -> torch.Tensor:
-        """Project residual and store sign bits as packed uint8.
-
-        Args:
-            residual: quantization error tensor (..., dim).
-            seed: random seed for reproducible projection.
-
-        Returns:
-            Sign bits packed into uint8 tensor.
-        """
+        """Project residual and store sign bits as uint8."""
         dim = residual.shape[-1]
         proj = self._generate_projection(seed, dim, residual.device)
-        # Project: (..., dim) @ (dim, dim) → (..., dim)
         projected = residual.float() @ proj
-        # Store signs: +1 → 1, -1 → 0
         sign_bits = (projected > 0).to(torch.uint8)
         return sign_bits
 
-    def decode(self, sign_bits: torch.Tensor, seed: int, scale: float = 1.0) -> torch.Tensor:
-        """Reconstruct approximate residual from sign bits.
-
-        Args:
-            sign_bits: uint8 tensor of sign bits (..., dim).
-            seed: random seed matching the encode call.
-            scale: scaling factor for the reconstruction magnitude.
-
-        Returns:
-            Approximate residual tensor (..., dim).
-        """
+    def decode(
+        self,
+        sign_bits: torch.Tensor,
+        seed: int,
+        scale: float | torch.Tensor = 1.0,
+    ) -> torch.Tensor:
+        """Reconstruct approximate residual from sign bits using scalar or per-vector L2 norm scale."""
         dim = sign_bits.shape[-1]
         proj = self._generate_projection(seed, dim, sign_bits.device)
-        # Convert signs back: 1 → +1, 0 → -1
         signs_float = sign_bits.float() * 2 - 1
-        # Inverse project: (..., dim) @ (dim, dim)^T → (..., dim)
         reconstructed = signs_float @ proj.T
+        if isinstance(scale, torch.Tensor):
+            return reconstructed * scale.to(device=reconstructed.device, dtype=reconstructed.dtype).unsqueeze(-1)
         return reconstructed * scale
 
 
@@ -413,7 +431,7 @@ class TurboQuantCompressor(nn.Module):
         decompressed = compressor.decompress(compressed)
     """
 
-    def __init__(self, config: TurboQuantConfig | None = None):
+    def __init__(self, config: TurboQuantConfig | None = None, base_seed: int = 31337):
         super().__init__()
         self.config = config or TurboQuantConfig()
         self.rotation = RandomRotation(dim=0, rotation_type=self.config.rotation_type)
@@ -422,12 +440,11 @@ class TurboQuantCompressor(nn.Module):
             block_size=self.config.block_size,
         )
         self.qjl = QJLResidualCorrector(dim=0)
-        self._seed_counter = 0
+        self._base_seed = int(base_seed)
 
     def _next_seed(self) -> int:
-        """Generate a unique seed for each compression call."""
-        self._seed_counter += 1
-        return self._seed_counter * 31337
+        """Return stable per-compressor seed so orthogonal & QJL matrices hit cache."""
+        return self._base_seed
 
     def compress(self, x: torch.Tensor) -> CompressedTensor:
         """Compress a tensor using TurboQuant two-stage algorithm.
@@ -465,10 +482,12 @@ class TurboQuantCompressor(nn.Module):
 
         # Stage 3 (optional): QJL residual correction for unbiased inner product
         qjl_signs = None
+        qjl_norms = None
         if self.config.use_qjl_residual:
-            # Compute quantization residual
+            # Compute quantization residual and per-vector L2 norms
             x_reconstructed = self.quantizer.dequantize(codes, scales, offsets, x_rotated.shape[-1])
-            residual = x_rotated - x_reconstructed
+            residual = x_rotated.float() - x_reconstructed
+            qjl_norms = torch.linalg.vector_norm(residual, dim=-1).to(torch.float16)
 
             # Encode residual sign bits (1-bit packed below)
             self.qjl.dim = x.shape[-1]
@@ -487,6 +506,7 @@ class TurboQuantCompressor(nn.Module):
             original_dtype=original_dtype,
             bits=self.config.integer_bits,
             bit_packed=True,
+            qjl_norms=qjl_norms,
         )
 
     def decompress(self, compressed: CompressedTensor) -> torch.Tensor:
@@ -514,16 +534,23 @@ class TurboQuantCompressor(nn.Module):
         offsets = compressed.offsets.float()
 
         # Stage 1: Dequantize from scalar codes
-        x_rotated = self.quantizer.dequantize(
-            codes, scales, offsets, original_last_dim
-        )
+        x_rotated = self.quantizer.dequantize(codes, scales, offsets, original_last_dim)
 
-        # Stage 2: Add QJL residual correction if available
+        # Stage 2: Add unbiased QJL residual correction if available
         if qjl_signs is not None:
             self.qjl.dim = original_last_dim
-            # Estimate residual magnitude from quantization step size
-            avg_scale = scales.mean().item()
-            residual_approx = self.qjl.decode(qjl_signs, compressed.rotation_seed, scale=avg_scale * 0.5)
+            if compressed.qjl_norms is not None:
+                norms = compressed.qjl_norms.float()
+                # Exact QJL estimator: sqrt(pi/2) * (||r||_2 / sqrt(d)), strictly zero on exact/zero blocks
+                per_vec_scale = torch.where(
+                    norms > 1e-7,
+                    norms * math.sqrt(math.pi / (2.0 * max(original_last_dim, 1))),
+                    torch.zeros_like(norms),
+                )
+                residual_approx = self.qjl.decode(qjl_signs, compressed.rotation_seed, scale=per_vec_scale)
+            else:
+                avg_scale = scales.mean().item()
+                residual_approx = self.qjl.decode(qjl_signs, compressed.rotation_seed, scale=avg_scale * 0.5)
             x_rotated = x_rotated + residual_approx
 
         # Stage 3: Inverse rotation to recover original coordinate space

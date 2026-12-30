@@ -117,11 +117,18 @@ def _ollama_generate_with_ctx(session: requests.Session, base_url: str, model: s
             return res.stdout.strip()
     except Exception:
         pass
-    # CLI shell secondary (handles special chars)
+    # CLI stdin secondary (no shell=True injection)
     try:
-        shell_cmd = f'echo {json.dumps(prompt)} | ollama run {model}'
-        res = subprocess.run(shell_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                              timeout=max(timeout, 90), shell=True)
+        res = subprocess.run(
+            ["ollama", "run", model],
+            input=prompt,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=max(timeout, 90),
+            shell=False,
+        )
         if res.returncode == 0 and res.stdout:
             return res.stdout.strip()
     except Exception:

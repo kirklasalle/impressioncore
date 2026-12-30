@@ -80,7 +80,7 @@ const _: () = assert!(offset_of!(KinectNativeFrameV3, audio_aec_mode) == 1932);
 #[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
-    fn SetDllDirectoryW(lpPathName: *const u16) -> i32;
+    fn LoadLibraryExW(lpLibFileName: *const u16, hFile: *mut c_void, dwFlags: u32) -> *mut c_void;
     fn LoadLibraryW(lpLibFileName: *const u16) -> *mut c_void;
     fn GetProcAddress(hModule: *mut c_void, lpProcName: *const u8) -> *mut c_void;
     fn FreeLibrary(hLibModule: *mut c_void) -> i32;
@@ -252,14 +252,22 @@ impl KinectBridgeV3 {
             dir_str.push('\\');
         }
         let model_dir_wide: Vec<u16> = dir_str.encode_utf16().chain(std::iter::once(0)).collect();
-        let dll_dir_wide = to_wide_null(parent_dir);
         let dll_wide = to_wide_null(dll_path);
 
+        const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
+        const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
+
         unsafe {
-            SetDllDirectoryW(dll_dir_wide.as_ptr());
-            let module = LoadLibraryW(dll_wide.as_ptr());
+            let mut module = LoadLibraryExW(
+                dll_wide.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+            );
             if module.is_null() {
-                return Err(format!("LoadLibraryW failed for {}", dll_path.display()));
+                module = LoadLibraryW(dll_wide.as_ptr());
+            }
+            if module.is_null() {
+                return Err(format!("LoadLibraryExW failed for {}", dll_path.display()));
             }
 
             let res = (|| -> Result<Self, String> {

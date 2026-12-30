@@ -129,10 +129,12 @@ app = FastAPI(
     lifespan=lifespan
 )
 
-# Add CORS middleware
+# Add centralized CORS middleware
+from src.core.config.cors_config import get_allowed_origins
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Configure appropriately for production
+    allow_origins=get_allowed_origins(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -410,8 +412,8 @@ async def general_exception_handler(request, exc):
 def create_server_config():
     """Create server configuration."""
     return {
-        "host": "0.0.0.0",
-        "port": 8000,
+        "host": os.environ.get("IMPRESSIONCORE_TEXTGEN_HOST", "127.0.0.1"),
+        "port": int(os.environ.get("IMPRESSIONCORE_TEXTGEN_PORT", "8000")),
         "log_level": "info",
         "access_log": True,
         "reload": False,  # Set to True for development

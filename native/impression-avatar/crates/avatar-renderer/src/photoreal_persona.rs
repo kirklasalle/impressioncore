@@ -18,10 +18,21 @@ pub struct PersonaEntry {
 
 pub fn discover_studio_personas(repo_root: &Path) -> Vec<PersonaEntry> {
     let mut list = Vec::new();
-    let dirs = [
-        repo_root.join("static").join("personas"),
-        PathBuf::from(r"D:\Projects\OpenAvatarStudio\app\assets\personas"),
-    ];
+    let mut dirs = vec![repo_root.join("static").join("personas")];
+    if let Ok(oa_dir) = std::env::var("IMPRESSIONCORE_OPENAVATAR_DIR") {
+        let base = PathBuf::from(oa_dir);
+        dirs.push(base.join("app").join("assets").join("personas"));
+        dirs.push(base.join("personas"));
+    }
+    if let Some(parent) = repo_root.parent() {
+        dirs.push(
+            parent
+                .join("OpenAvatarStudio")
+                .join("app")
+                .join("assets")
+                .join("personas"),
+        );
+    }
     let known = [
         ("marcus_studio.jpg", "Marcus (Studio Photoreal)"),
         ("krista_nexus_studio.jpg", "KristaNexus (12-State Multi-Expression)"),

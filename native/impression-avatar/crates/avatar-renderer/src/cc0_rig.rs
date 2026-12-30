@@ -121,10 +121,21 @@ pub struct Cc0HumanRig {
 }
 
 pub fn discover_cc0_human_dir(repo_root: &Path) -> Option<PathBuf> {
-    let candidates = [
-        repo_root.join("static").join("cc0_human"),
-        PathBuf::from(r"D:\Projects\OpenAvatarStudio\app\assets\cc0_human"),
-    ];
+    let mut candidates = vec![repo_root.join("static").join("cc0_human")];
+    if let Ok(oa_dir) = std::env::var("IMPRESSIONCORE_OPENAVATAR_DIR") {
+        let base = PathBuf::from(oa_dir);
+        candidates.push(base.join("app").join("assets").join("cc0_human"));
+        candidates.push(base.join("cc0_human"));
+    }
+    if let Some(parent) = repo_root.parent() {
+        candidates.push(
+            parent
+                .join("OpenAvatarStudio")
+                .join("app")
+                .join("assets")
+                .join("cc0_human"),
+        );
+    }
     candidates
         .into_iter()
         .find(|d| d.join("base.obj").is_file() && d.join("default.mhskel").is_file())

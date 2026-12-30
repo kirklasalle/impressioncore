@@ -272,28 +272,24 @@ class RLMPolicyNetwork(nn.Module):
 
     def save(self, path: str):
         """Save model checkpoint."""
+        cfg_dict = {k: v for k, v in vars(self.config).items() if not k.startswith("_")}
         torch.save({
-            'config': self.config,
+            'config': cfg_dict,
             'state_dict': self.state_dict(),
         }, path)
         logger.info(f"Model saved to {path}")
 
     @classmethod
     def load(cls, path: str, device: str = "cuda") -> "RLMPolicyNetwork":
-        """Load model from checkpoint.
-
-        Handles both:
-        - Direct model saves (with 'config' and 'state_dict')
-        - Trainer checkpoints (with 'policy_state')
-        """
-        checkpoint = torch.load(path, map_location=device)
+        """Load model from checkpoint using weights_only=True (safe deserialization)."""
+        checkpoint = torch.load(path, map_location=device, weights_only=True)
 
         # Determine checkpoint format
-        if 'config' in checkpoint:
-            # Direct model save format
-            config = checkpoint['config']
+        if isinstance(checkpoint, dict) and 'config' in checkpoint:
+            raw_cfg = checkpoint['config']
+            config = PolicyConfig(**raw_cfg) if isinstance(raw_cfg, dict) else PolicyConfig()
             state_dict = checkpoint['state_dict']
-        elif 'policy_state' in checkpoint:
+        elif isinstance(checkpoint, dict) and 'policy_state' in checkpoint:
             # Trainer checkpoint format - use default config
             config = PolicyConfig()
             state_dict = checkpoint['policy_state']

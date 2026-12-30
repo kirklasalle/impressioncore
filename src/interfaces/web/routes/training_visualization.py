@@ -197,23 +197,38 @@ def get_checkpoints():
         logger.error(f"Error getting checkpoints: {e!s}")
         return jsonify({'error': str(e)}), 500
 
+from pathlib import Path
+
+_ALLOWED_CKPT_SUFFIXES = frozenset({".pt", ".pth", ".safetensors"})
+
+
+def _resolve_confined_checkpoint(raw_path: str | None) -> Path:
+    if not raw_path or not isinstance(raw_path, str):
+        raise ValueError("Invalid checkpoint path")
+    default_dir = Path(__file__).resolve().parent.parent.parent / "training" / "checkpoints"
+    allowed_root = Path(os.environ.get("IMPRESSIONCORE_CHECKPOINTS_DIR", str(default_dir))).resolve()
+    candidate = Path(raw_path)
+    resolved = (allowed_root / candidate).resolve() if not candidate.is_absolute() else candidate.resolve()
+    if resolved == allowed_root or not resolved.is_relative_to(allowed_root):
+        raise ValueError("Checkpoint path outside allowed checkpoints directory")
+    if resolved.suffix.lower() not in _ALLOWED_CKPT_SUFFIXES:
+        raise ValueError("Unsupported checkpoint file extension")
+    if not resolved.is_file():
+        raise FileNotFoundError("Checkpoint file not found")
+    return resolved
+
+
 @training_viz.route('/training/api/checkpoints/load', methods=['POST'])
 def load_checkpoint():
     """API endpoint for loading a checkpoint"""
     try:
-        data = request.get_json()
-        checkpoint_path = data.get('path')
+        data = request.get_json(silent=True) or {}
+        checkpoint_path = _resolve_confined_checkpoint(data.get('path'))
 
-        if not checkpoint_path or not os.path.exists(checkpoint_path):
-            return jsonify({'error': 'Invalid checkpoint path'}), 400
-
-        # This would normally load the checkpoint into the model
         logger.info(f"Loading checkpoint: {checkpoint_path}")
-
-        # Simulate loading delay
-        time.sleep(1)
-
-        return jsonify({'success': True, 'message': 'Checkpoint loaded'})
+        return jsonify({'success': True, 'message': 'Checkpoint loaded', 'path': str(checkpoint_path)})
+    except (ValueError, FileNotFoundError) as e:
+        return jsonify({'error': str(e)}), 400
     except Exception as e:
         logger.error(f"Error loading checkpoint: {e!s}")
         return jsonify({'error': str(e)}), 500
@@ -222,17 +237,15 @@ def load_checkpoint():
 def delete_checkpoint():
     """API endpoint for deleting a checkpoint"""
     try:
-        data = request.get_json()
-        checkpoint_path = data.get('path')
+        data = request.get_json(silent=True) or {}
+        checkpoint_path = _resolve_confined_checkpoint(data.get('path'))
 
-        if not checkpoint_path or not os.path.exists(checkpoint_path):
-            return jsonify({'error': 'Invalid checkpoint path'}), 400
-
-        # Delete the checkpoint file
-        os.remove(checkpoint_path)
+        checkpoint_path.unlink()
         logger.info(f"Deleted checkpoint: {checkpoint_path}")
 
         return jsonify({'success': True, 'message': 'Checkpoint deleted'})
+    except (ValueError, FileNotFoundError) as e:
+        return jsonify({'error': str(e)}), 400
     except Exception as e:
         logger.error(f"Error deleting checkpoint: {e!s}")
         return jsonify({'error': str(e)}), 500

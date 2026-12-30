@@ -60,7 +60,7 @@ class GuardianAgent:
             "healthCheckIntervalMs": 30000,
             "autoStart": True,
             "contextSize": 4096,
-            "flashAttn": True,
+            "flashAttn": False,
             **(config or {})
         }
 

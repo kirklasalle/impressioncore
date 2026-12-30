@@ -108,8 +108,25 @@ from src.core.utils.gpu_memory import (
     optimize_for_available_memory,
 )
 
+from pathlib import Path
+
 # Create blueprint
 tokenizer_training_bp = Blueprint("tokenizer_training", __name__, url_prefix="/tokenizer")
+
+
+def _validate_job_id(job_id: str) -> str:
+    if not isinstance(job_id, str):
+        raise ValueError("Invalid job_id")
+    parsed = uuid.UUID(job_id.strip())
+    return str(parsed)
+
+
+def _confined_temp_path(filename: str) -> Path:
+    root = Path(current_app.config['TEMP_DIR']).resolve()
+    target = (root / filename).resolve()
+    if target == root or not target.is_relative_to(root):
+        raise ValueError("Path escaped TEMP_DIR")
+    return target
 
 # Allowed file extensions
 ALLOWED_EXTENSIONS = {
@@ -124,28 +141,27 @@ def allowed_file(filename: str, category: str) -> bool:
 
 def get_training_status(job_id: str) -> dict[str, Any]:
     """Get training status for a specific job."""
-    status_file = os.path.join(
-        current_app.config['TEMP_DIR'],
-        f"tokenizer_job_{job_id}_status.json"
-    )
+    try:
+        safe_id = _validate_job_id(job_id)
+        status_file = _confined_temp_path(f"tokenizer_job_{safe_id}_status.json")
+    except ValueError:
+        return {'status': 'not_found', 'message': 'Invalid training job id'}
 
-    if not os.path.exists(status_file):
+    if not status_file.is_file():
         return {
             'status': 'not_found',
             'message': 'Training job not found'
         }
 
-    with open(status_file) as f:
+    with open(status_file, encoding='utf-8') as f:
         return json.load(f)
 
 def update_training_status(job_id: str, status: dict[str, Any]) -> None:
     """Update training status for a specific job."""
-    status_file = os.path.join(
-        current_app.config['TEMP_DIR'],
-        f"tokenizer_job_{job_id}_status.json"
-    )
+    safe_id = _validate_job_id(job_id)
+    status_file = _confined_temp_path(f"tokenizer_job_{safe_id}_status.json")
 
-    with open(status_file, 'w') as f:
+    with open(status_file, 'w', encoding='utf-8') as f:
         json.dump(status, f)
 
 @tokenizer_training_bp.route('/')
@@ -358,20 +374,25 @@ def simulate_training(job_id):
 @tokenizer_training_bp.route('/download/<job_id>')
 def download_tokenizer(job_id):
     """Download trained tokenizer files."""
-    status = get_training_status(job_id)
+    try:
+        safe_id = _validate_job_id(job_id)
+    except ValueError:
+        return jsonify({'success': False, 'message': 'Invalid job_id'}), 400
+
+    status = get_training_status(safe_id)
 
     if status.get('status') != 'complete':
         flash('Tokenizer training is not complete yet')
         return redirect(url_for('tokenizer_training.index'))
 
-    # In a real implementation, we would return the actual tokenizer file
-    # For the demo, we'll create a sample tokenizer file
-    job_dir = os.path.join(current_app.config['TEMP_DIR'], f"tokenizer_job_{job_id}")
-    tokenizer_file = os.path.join(job_dir, f"tokenizer_{job_id}.json")
+    job_dir = _confined_temp_path(f"tokenizer_job_{safe_id}")
+    tokenizer_file = (job_dir / f"tokenizer_{safe_id}.json").resolve()
+    if not tokenizer_file.is_relative_to(job_dir):
+        return jsonify({'success': False, 'message': 'Invalid tokenizer path'}), 400
 
-    # Create a sample tokenizer file if it doesn't exist
-    if not os.path.exists(tokenizer_file):
-        with open(tokenizer_file, 'w') as f:
+    if not tokenizer_file.is_file():
+        job_dir.mkdir(parents=True, exist_ok=True)
+        with open(tokenizer_file, 'w', encoding='utf-8') as f:
             json.dump({
                 'type': status['config']['model_type'],
                 'vocab_size': status['config']['vocab_size'],
@@ -381,8 +402,8 @@ def download_tokenizer(job_id):
             }, f, indent=2)
 
     return send_from_directory(
-        job_dir,
-        f"tokenizer_{job_id}.json",
+        str(job_dir),
+        f"tokenizer_{safe_id}.json",
         as_attachment=True,
         download_name=f"impressioncore_tokenizer_{status['config']['model_type']}.json"
     )
@@ -390,26 +411,25 @@ def download_tokenizer(job_id):
 @tokenizer_training_bp.route('/delete/<job_id>', methods=['POST'])
 def delete_job(job_id):
     """Delete a tokenizer training job and its files."""
-    job_dir = os.path.join(current_app.config['TEMP_DIR'], f"tokenizer_job_{job_id}")
-    status_file = os.path.join(
-        current_app.config['TEMP_DIR'],
-        f"tokenizer_job_{job_id}_status.json"
-    )
+    try:
+        safe_id = _validate_job_id(job_id)
+        job_dir = _confined_temp_path(f"tokenizer_job_{safe_id}")
+        status_file = _confined_temp_path(f"tokenizer_job_{safe_id}_status.json")
+    except ValueError:
+        return jsonify({'success': False, 'message': 'Invalid job_id'}), 400
 
-    # Check if job exists
-    if not os.path.exists(status_file):
+    if not status_file.is_file():
         return jsonify({
             'success': False,
             'message': 'Training job not found'
         }), 404
 
-    # Delete job files
     try:
         import shutil
-        if os.path.exists(job_dir):
+        if job_dir.is_dir():
             shutil.rmtree(job_dir)
-        if os.path.exists(status_file):
-            os.remove(status_file)
+        if status_file.is_file():
+            status_file.unlink()
 
         return jsonify({
             'success': True,

@@ -60,19 +60,29 @@ class MCPStdioSession:
     def is_alive(self) -> bool:
         return self.process is not None and self.process.returncode is None
 
+    _ALLOWED_EXECUTABLES = frozenset({"python", "python3", "python.exe", "python3.exe", "node", "node.exe"})
+
     def _validate_launch_target(self) -> None:
         exe_path = Path(self.command)
-        if not (exe_path.is_file() or shutil.which(self.command)):
+        resolved_exe = exe_path if exe_path.is_file() else (Path(shutil.which(self.command)) if shutil.which(self.command) else None)
+        if resolved_exe is None:
             raise FileNotFoundError(f"MCP executable not found: {self.command}")
+        if resolved_exe.name.lower() not in self._ALLOWED_EXECUTABLES:
+            raise ValueError(f"MCP executable '{resolved_exe.name}' is not in allowed interpreter allowlist")
         if not self.args:
             raise ValueError(f"MCP server '{self.server_name}' is missing script argument")
         script_path = Path(self.args[0]).resolve(strict=False)
         if not script_path.exists():
             raise FileNotFoundError(f"MCP server script not found: {script_path}")
-        if self.allowed_script_root is not None and not script_path.is_relative_to(self.allowed_script_root):
-            raise ValueError(
-                f"MCP script '{script_path}' is outside allowed directory '{self.allowed_script_root}'"
-            )
+        if self.allowed_script_root is not None:
+            if not script_path.is_relative_to(self.allowed_script_root):
+                raise ValueError(
+                    f"MCP script '{script_path}' is outside allowed directory '{self.allowed_script_root}'"
+                )
+            if self.cwd:
+                cwd_path = Path(self.cwd).resolve(strict=False)
+                if not cwd_path.is_relative_to(self.allowed_script_root) and cwd_path != _project_root.resolve():
+                    raise ValueError(f"MCP cwd '{cwd_path}' is outside allowed root")
 
     async def _drain_stderr(self) -> None:
         assert self.process is not None and self.process.stderr is not None

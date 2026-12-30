@@ -6,22 +6,26 @@ from copy import deepcopy
 from typing import Dict, Any
 
 # Canonical offering lineup used by Builder and Dashboard discovery.
+# Dimensions are calibrated to their declared parameter tiers and hardware targets:
+#   - B1/B2 use Pascal sm_61-safe FP32 without FlashAttention-2 (GTX 1050 Ti 4GB VRAM)
+#   - B3 504M / B3 Ultra 3B MoE target Ampere+ cloud/workstation GPUs (Colab / GCP Spot L4 sm_89)
 OFFERING_PRESETS: Dict[str, Dict[str, Any]] = {
     "b1_39m": {
         "id": "b1_39m",
         "stage": "B1",
         "name": "B1 Hope 39M",
         "target_params_m": 39,
+        "recommendedHardware": "NVIDIA GTX 1050 Ti (4GB, sm_61) or CPU",
         "model": {
             "architecture": "transformer",
             "preset": "b1_39m",
             "layers": 8,
-            "hiddenSize": 768,
-            "heads": 12,
-            "intermediateSize": 3072,
-            "contextWindow": 4096,
-            "vocabSize": 50257,
-            "precision": "fp16",
+            "hiddenSize": 512,
+            "heads": 8,
+            "intermediateSize": 2048,
+            "contextWindow": 2048,
+            "vocabSize": 28000,
+            "precision": "fp32",
             "activation": "gelu",
             "flashAttention": False,
             "rope": True,
@@ -32,7 +36,7 @@ OFFERING_PRESETS: Dict[str, Dict[str, Any]] = {
             "learningRate": 5e-5,
             "warmupSteps": 100,
             "scheduler": "cosine",
-            "precision": "fp16",
+            "precision": "fp32",
             "gradCheckpoint": True,
             "gradAccumSteps": 8,
             "maxSteps": 0,
@@ -44,16 +48,17 @@ OFFERING_PRESETS: Dict[str, Dict[str, Any]] = {
         "stage": "B2",
         "name": "B2 Insight 50M",
         "target_params_m": 50,
+        "recommendedHardware": "NVIDIA GTX 1050 Ti (4GB, sm_61) / RTX 3050",
         "model": {
             "architecture": "transformer",
             "preset": "b2_50m",
             "layers": 10,
-            "hiddenSize": 832,
-            "heads": 13,
-            "intermediateSize": 3328,
+            "hiddenSize": 576,
+            "heads": 9,
+            "intermediateSize": 2048,
             "contextWindow": 4096,
-            "vocabSize": 50257,
-            "precision": "fp16",
+            "vocabSize": 28000,
+            "precision": "fp32",
             "activation": "gelu",
             "flashAttention": False,
             "rope": True,
@@ -64,7 +69,7 @@ OFFERING_PRESETS: Dict[str, Dict[str, Any]] = {
             "learningRate": 4e-5,
             "warmupSteps": 150,
             "scheduler": "cosine",
-            "precision": "fp16",
+            "precision": "fp32",
             "gradCheckpoint": True,
             "gradAccumSteps": 10,
             "maxSteps": 0,
@@ -76,16 +81,18 @@ OFFERING_PRESETS: Dict[str, Dict[str, Any]] = {
         "stage": "B3",
         "name": "B3 Apex 504M",
         "target_params_m": 504,
+        "recommendedHardware": "NVIDIA L4 / RTX 3060+ (Ampere+ sm_80, 12GB+ VRAM)",
+        "minComputeCapability": "8.0",
         "model": {
             "architecture": "transformer",
             "preset": "b3_504m",
             "layers": 24,
-            "hiddenSize": 3072,
-            "heads": 24,
-            "intermediateSize": 12288,
+            "hiddenSize": 1280,
+            "heads": 16,
+            "intermediateSize": 4608,
             "contextWindow": 4096,
             "vocabSize": 50257,
-            "precision": "fp16",
+            "precision": "bf16",
             "activation": "gelu",
             "flashAttention": True,
             "rope": True,
@@ -96,7 +103,7 @@ OFFERING_PRESETS: Dict[str, Dict[str, Any]] = {
             "learningRate": 2e-5,
             "warmupSteps": 300,
             "scheduler": "cosine",
-            "precision": "fp16",
+            "precision": "bf16",
             "gradCheckpoint": True,
             "gradAccumSteps": 16,
             "maxSteps": 0,
@@ -108,16 +115,20 @@ OFFERING_PRESETS: Dict[str, Dict[str, Any]] = {
         "stage": "B3",
         "name": "B3 Ultra 3B MoE",
         "target_params_m": 3200,
+        "recommendedHardware": "NVIDIA L4 / A100 (Ampere+ sm_80, 24GB+ VRAM)",
+        "minComputeCapability": "8.0",
+        "numExperts": 8,
+        "expertsPerToken": 2,
         "model": {
             "architecture": "transformer",
             "preset": "b3_3b",
-            "layers": 32,
-            "hiddenSize": 4096,
-            "heads": 32,
-            "intermediateSize": 16384,
+            "layers": 20,
+            "hiddenSize": 1536,
+            "heads": 16,
+            "intermediateSize": 2816,
             "contextWindow": 8192,
             "vocabSize": 50257,
-            "precision": "fp16",
+            "precision": "bf16",
             "activation": "gelu",
             "flashAttention": True,
             "rope": True,
@@ -128,7 +139,7 @@ OFFERING_PRESETS: Dict[str, Dict[str, Any]] = {
             "learningRate": 1e-5,
             "warmupSteps": 500,
             "scheduler": "cosine",
-            "precision": "fp16",
+            "precision": "bf16",
             "gradCheckpoint": True,
             "gradAccumSteps": 32,
             "maxSteps": 0,
@@ -136,6 +147,37 @@ OFFERING_PRESETS: Dict[str, Dict[str, Any]] = {
         },
     },
 }
+
+
+def resolve_hardware_precision_and_attention(
+    model_cfg: Dict[str, Any],
+    *,
+    compute_capability: tuple[int, int] | None = None,
+) -> Dict[str, Any]:
+    """Gate FlashAttention and reduced-precision flags to active GPU silicon (Pascal sm_61 safe)."""
+    resolved = deepcopy(model_cfg)
+    cap = compute_capability
+    if cap is None:
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                cap = torch.cuda.get_device_capability(0)
+            else:
+                cap = (0, 0)
+        except Exception:
+            cap = (0, 0)
+
+    major, minor = cap
+    # FlashAttention-2 requires Ampere+ (sm_80); Tensor Core FP16/BF16 requires Volta/Ampere+
+    if (major, minor) < (8, 0):
+        resolved["flashAttention"] = False
+    if (major, minor) < (7, 0):
+        # Pascal (sm_61, e.g. GTX 1050 Ti) runs FP16 at 1/64 FP32 rate and lacks BF16
+        resolved["precision"] = "fp32"
+    elif (major, minor) < (8, 0) and resolved.get("precision") == "bf16":
+        resolved["precision"] = "fp16"
+    return resolved
 
 
 def get_builder_offering_presets() -> Dict[str, Dict[str, Any]]:

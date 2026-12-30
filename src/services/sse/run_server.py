@@ -275,7 +275,10 @@ app = create_app()
 
 
 def main():
-    app.run(debug=True, host='0.0.0.0', port=5000)
+    host = os.environ.get("IMPRESSIONCORE_BUILDER_HOST", "127.0.0.1")
+    port = int(os.environ.get("IMPRESSIONCORE_BUILDER_PORT", "5000"))
+    debug = os.environ.get("IMPRESSIONCORE_DEBUG", "0") == "1"
+    app.run(debug=debug, host=host, port=port, use_reloader=False)
 
 
 if __name__ == '__main__':

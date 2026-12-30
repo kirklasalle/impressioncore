@@ -1,3 +1,4 @@
-# Pin Cargo build target directory off C:\ onto G:\ImpressionCore_Runtime (HW-01)
-[build]
-target-dir = "G:/ImpressionCore_Runtime/cargo_target"
+# Portable workspace Cargo config.
+# On multi-drive workstations with G:\, `build_native_avatar.bat` pins
+# CARGO_TARGET_DIR and CARGO_HOME to G:\ImpressionCore_Runtime automatically
+# without hardcoding a Windows drive letter into version-controlled config.

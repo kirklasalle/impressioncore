@@ -1,4 +1,4 @@
-//! ImpressionCore Standalone Native Living Avatar & Official Virtual ID Engine (v1.2.0)
+//! ImpressionCore Standalone Native Living Avatar & Official Virtual ID Engine (v1.2.1)
 //! - Cinema PBR `wgpu` Dual-Avatar Renderer powered by OpenAvatarStudio's 163-Bone + 60-FACS
 //!   CC0 MakeHuman Skeletal Human PBR+SSS (Mode A), Multi-Primitive Textured 52-ARKit `.glb`,
 //!   and 60+ FPS Multi-Expression Photoreal Personas + Live Kinect/UVC Official Virtual ID (Mode B)
@@ -111,7 +111,7 @@ fn resolve_repo_root() -> PathBuf {
             }
         }
     }
-    PathBuf::from(r"d:\Projects\impressioncore")
+    env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
 fn stage_badge_color(stage: VoicePipelineStage) -> egui::Color32 {
@@ -179,9 +179,11 @@ struct GpuWindowContext {
     avatar_renderer: DualAvatarWgpuRenderer,
 }
 
+const MAX_CHAT_LOG_ENTRIES: usize = 200;
+
 struct LivingAvatarApp {
     repo_root: PathBuf,
-    job_guard: Win32KillOnCloseJob,
+    job_guard: Arc<Win32KillOnCloseJob>,
     sensor_bus: UnifiedSensorBus,
     biometrics: Option<NativeBiometricEngine>,
     duplex: DuplexOrchestrator,
@@ -222,13 +224,17 @@ impl LivingAvatarApp {
         initial_window_mode: WindowDisplayMode,
         window_smoke: bool,
     ) -> Result<Self, String> {
-        let job_guard = Win32KillOnCloseJob::new()?;
+        let job_guard = Arc::new(Win32KillOnCloseJob::new()?);
         let sensor_bus = UnifiedSensorBus::discover_passive(&repo_root);
         let media_bridge = sensor_bus.media_bridge();
         let biometrics = media_bridge
             .as_ref()
             .and_then(|mb| NativeBiometricEngine::initialize(Arc::clone(mb), &repo_root).ok());
-        let duplex = DuplexOrchestrator::new(repo_root.clone(), &job_guard, media_bridge);
+        let duplex = DuplexOrchestrator::new(
+            repo_root.clone(),
+            Arc::clone(&job_guard),
+            media_bridge,
+        );
         if !window_smoke {
             // Pre-warm CPU faster-whisper tiny.en immediately in the background (0 MiB VRAM, no mic opened)
             duplex.warmup_whisper_async();
@@ -297,6 +303,14 @@ impl LivingAvatarApp {
             window_smoke_budget: if window_smoke { Some(0) } else { None },
             should_exit_smoke: false,
         })
+    }
+
+    fn push_chat_log(&mut self, role: &str, msg: String) {
+        self.chat_log.push((role.to_string(), msg));
+        if self.chat_log.len() > MAX_CHAT_LOG_ENTRIES {
+            let excess = self.chat_log.len() - MAX_CHAT_LOG_ENTRIES;
+            self.chat_log.drain(..excess);
+        }
     }
 
     fn toggle_window_mode(&mut self) {
@@ -1077,7 +1091,7 @@ impl LivingAvatarApp {
             let prompt = self.chat_input.trim().to_string();
             if !prompt.is_empty() {
                 self.chat_input.clear();
-                self.chat_log.push(("YOU".to_string(), prompt.clone()));
+                self.push_chat_log("YOU", prompt.clone());
                 self.streaming_reply.clear();
                 self.cognitive_state = CognitiveGazeState::Thinking;
                 self.duplex.submit_user_turn(&prompt, &self.job_guard);
@@ -1165,7 +1179,7 @@ impl LivingAvatarApp {
                 }
                 DuplexUiEvent::UserTranscript(txt) => {
                     self.status_banner = format!("Heard: \"{txt}\" -> querying Qwen3-1.7B...");
-                    self.chat_log.push(("YOU (VOICE)".to_string(), txt.clone()));
+                    self.push_chat_log("YOU (VOICE)", txt.clone());
                     self.streaming_reply.clear();
                     self.cognitive_state = CognitiveGazeState::Thinking;
                     self.duplex.submit_user_turn(&txt, &self.job_guard);
@@ -1188,7 +1202,7 @@ impl LivingAvatarApp {
                     self.llm_status_label = "ONLINE (127.0.0.1:8081)".to_string();
                     self.streaming_reply.clear();
                     if !full_text.is_empty() {
-                        self.chat_log.push(("AVATAR".to_string(), full_text));
+                        self.push_chat_log("AVATAR", full_text);
                     }
                 }
                 DuplexUiEvent::BargeIn { reason } => {
@@ -1201,7 +1215,7 @@ impl LivingAvatarApp {
                     };
                 }
                 DuplexUiEvent::ToolNotice(notice) => {
-                    self.chat_log.push(("NEXUS/MCP".to_string(), notice));
+                    self.push_chat_log("NEXUS/MCP", notice);
                 }
                 DuplexUiEvent::Error(err) => {
                     self.status_banner = format!("Duplex error: {err}");
@@ -1818,9 +1832,9 @@ fn run_cli_probe(
             .unwrap_or_else(|_| r"G:\ImpressionCore_Runtime".to_string()),
     );
     println!("========================================================================");
-    println!(" ImpressionCore Native Living Avatar Engine v1.2.0 (CC0 PBR + Duplex)");
+    println!(" ImpressionCore Native Living Avatar Engine v1.2.1 (CC0 PBR + Duplex)");
     println!("========================================================================");
-    let job = Win32KillOnCloseJob::new()?;
+    let job = Arc::new(Win32KillOnCloseJob::new()?);
     println!("  [READY  ] Win32 Process Containment  -> JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE");
 
     check_asset("Runtime Scratch (G:\\)", &scratch_root);
@@ -1873,7 +1887,7 @@ fn run_cli_probe(
             bio.has_face_onnx(),
             bio.has_voice_onnx()
         );
-        let duplex = DuplexOrchestrator::new(repo_root.to_path_buf(), &job, Some(mb));
+        let duplex = DuplexOrchestrator::new(repo_root.to_path_buf(), Arc::clone(&job), Some(mb));
         println!(
             "  [READY  ] Zero-Disk Piper + WASAPI   -> {} | llama-server: {}",
             duplex.piper_voice_label(),
@@ -1969,7 +1983,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let event_loop = EventLoop::new()?;
-    event_loop.set_control_flow(ControlFlow::Poll);
+    event_loop.set_control_flow(ControlFlow::Wait);
     let mut app = LivingAvatarApp::new(repo_root, initial_mode, window_smoke_flag)?;
     event_loop.run_app(&mut app)?;
     Ok(())

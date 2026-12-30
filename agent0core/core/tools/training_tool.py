@@ -151,22 +151,32 @@ class TrainingTool:
 
         return {"checkpoints": checkpoints, "count": len(checkpoints)}
 
+    def _resolve_confined_checkpoint(self, path: str) -> Path | None:
+        allowed_roots = [self.CHECKPOINTS_DIR.resolve(), (_project_root / "checkpoints").resolve(), (_project_root / "models").resolve()]
+        candidate = Path(path)
+        resolved = (self.CHECKPOINTS_DIR / candidate).resolve() if not candidate.is_absolute() else candidate.resolve()
+        if resolved.suffix.lower() not in {".pt", ".pth", ".safetensors"}:
+            return None
+        if not any(resolved.is_relative_to(root) for root in allowed_roots):
+            return None
+        return resolved
+
     async def _checkpoint_info(self, path: str | None) -> dict[str, Any]:
-        """Get detailed info about a checkpoint."""
+        """Get detailed info about a checkpoint (confined & weights_only=True)."""
         if not path:
-            # Use latest checkpoint
             if not self.CHECKPOINTS_DIR.exists():
                 return {"error": "No checkpoints directory"}
             checkpoints = list(self.CHECKPOINTS_DIR.glob("*.pt"))
             if not checkpoints:
                 return {"error": "No checkpoints found"}
-            ckpt_path = max(checkpoints, key=lambda f: f.stat().st_mtime)
+            ckpt_path = max(checkpoints, key=lambda f: f.stat().st_mtime).resolve()
         else:
-            ckpt_path = Path(path)
-            if not ckpt_path.exists():
-                ckpt_path = self.CHECKPOINTS_DIR / path
+            resolved = self._resolve_confined_checkpoint(path)
+            if resolved is None:
+                return {"error": f"Checkpoint path rejected (outside allowed roots or unsupported extension): {path}"}
+            ckpt_path = resolved
 
-        if not ckpt_path.exists():
+        if not ckpt_path.is_file():
             return {"error": f"Checkpoint not found: {ckpt_path}"}
 
         info = {
@@ -178,7 +188,7 @@ class TrainingTool:
 
         try:
             import torch
-            ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+            ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
             info["keys"] = list(ckpt.keys())
             if "model_state_dict" in ckpt:
                 model_keys = list(ckpt["model_state_dict"].keys())

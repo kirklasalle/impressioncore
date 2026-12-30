@@ -2,8 +2,10 @@
 """
 ImpressionCore Web Builder HTML View Routes Blueprint
 """
-import os
-from flask import Blueprint, render_template, request, redirect, url_for, flash, send_from_directory, current_app
+from pathlib import Path
+
+from flask import Blueprint, current_app, flash, redirect, render_template, request, url_for
+from werkzeug.utils import secure_filename
 
 # Create blueprint
 builder_views_bp = Blueprint('builder_views', __name__)
@@ -29,18 +31,22 @@ def data_prep():
 
 @builder_views_bp.route('/data_prep/upload', methods=['POST'])
 def data_prep_upload():
-    upload_dir = os.path.join(current_app.root_path, '../../../data/uploads')
-    os.makedirs(upload_dir, exist_ok=True)
+    upload_root = (Path(current_app.root_path) / '../../../data/uploads').resolve()
+    upload_root.mkdir(parents=True, exist_ok=True)
     file = request.files.get('dataFile')
     if not file:
         flash('No file selected.', 'danger')
         return redirect(url_for('builder_views.data_prep'))
-    filename = file.filename
-    if not filename or not (filename.endswith('.txt') or filename.endswith('.csv') or filename.endswith('.json')):
+    raw_name = file.filename or ''
+    filename = secure_filename(raw_name)
+    if not filename or not filename.lower().endswith(('.txt', '.csv', '.json')):
         flash('Invalid file type. Only .txt, .csv, .json allowed.', 'danger')
         return redirect(url_for('builder_views.data_prep'))
-    save_path = os.path.join(upload_dir, filename)
-    file.save(save_path)
+    save_path = (upload_root / filename).resolve()
+    if save_path.parent != upload_root or not save_path.is_relative_to(upload_root):
+        flash('Invalid upload destination.', 'danger')
+        return redirect(url_for('builder_views.data_prep'))
+    file.save(str(save_path))
     flash(f'File {filename} uploaded successfully.', 'success')
     return redirect(url_for('builder_views.data_prep'))
 

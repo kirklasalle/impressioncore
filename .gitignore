@@ -116,6 +116,11 @@ backups/
 
 # Binary/compiled
 bin/
+*.obj
+*.lib
+*.exp
+*.pdb
+*.sqlite
 
 # Large data and binary files (GitHub 100MB file limit)
 *.db

@@ -104,20 +104,20 @@ class B3Config:
 
 @dataclass
 class B3Config3B(B3Config):
-    """3B parameter configuration with 128k context window."""
+    """~3.16B parameter MoE configuration with 128k context window (cloud/Ampere+ training tier)."""
 
-    # Scale up for 3B parameters
-    embed_dim: int = 4096        # 768 → 4096 (5.3x increase)
-    num_layers: int = 32         # 8 → 32 (4x increase)
-    num_heads: int = 32          # 12 → 32 (2.7x increase)
+    # Authentic ~3.16B total parameter B3 MoE scaling (verified on meta device)
+    embed_dim: int = 1536
+    num_layers: int = 20
+    num_heads: int = 16
 
-    # Expert system scaling
-    num_experts: int = 64        # 8 → 64 (8x increase)
-    expert_dim: int = 16384      # 2048 → 16384 (8x increase)
-    experts_per_token: int = 8   # 2 → 8 (4x increase)
+    # Expert system scaling (8 experts, top-2 active per token)
+    num_experts: int = 8
+    expert_dim: int = 2816
+    experts_per_token: int = 2
 
     # Context window
-    max_seq_length: int = 131072 # 4096 → 128k (32x increase)
+    max_seq_length: int = 131072
 
     # Quantization settings
     quantization_bits: int = 4
@@ -439,15 +439,50 @@ class EfficientMultiHeadLatentAttention(nn.Module):
             nn.ReLU()
         )
 
-        # Standard projections
+        # Unified attention projections shared across training, eval, KV-cache, and linear attention
         self.q_proj = nn.Linear(embed_dim, embed_dim)
         self.k_proj = nn.Linear(embed_dim, embed_dim)
         self.v_proj = nn.Linear(embed_dim, embed_dim)
         self.out_proj = nn.Linear(embed_dim, embed_dim)
+        self.attn_dropout = nn.Dropout(dropout)
 
-        # Sliding window attention for local context
-        self.local_attention = nn.MultiheadAttention(
-            embed_dim, num_heads, dropout=dropout, batch_first=True
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ):
+        """Migrate legacy `local_attention` MHA weights into unified Q/K/V/Out projections."""
+        in_w_key = prefix + "local_attention.in_proj_weight"
+        in_b_key = prefix + "local_attention.in_proj_bias"
+        out_w_key = prefix + "local_attention.out_proj.weight"
+        out_b_key = prefix + "local_attention.out_proj.bias"
+        if in_w_key in state_dict:
+            q_w, k_w, v_w = state_dict.pop(in_w_key).chunk(3, dim=0)
+            state_dict[prefix + "q_proj.weight"] = q_w
+            state_dict[prefix + "k_proj.weight"] = k_w
+            state_dict[prefix + "v_proj.weight"] = v_w
+        if in_b_key in state_dict:
+            q_b, k_b, v_b = state_dict.pop(in_b_key).chunk(3, dim=0)
+            state_dict[prefix + "q_proj.bias"] = q_b
+            state_dict[prefix + "k_proj.bias"] = k_b
+            state_dict[prefix + "v_proj.bias"] = v_b
+        if out_w_key in state_dict:
+            state_dict[prefix + "out_proj.weight"] = state_dict.pop(out_w_key)
+        if out_b_key in state_dict:
+            state_dict[prefix + "out_proj.bias"] = state_dict.pop(out_b_key)
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
         )
 
     def forward(self, x, mask=None, layer_idx=None):
@@ -460,79 +495,66 @@ class EfficientMultiHeadLatentAttention(nn.Module):
             # Use sliding window + linear attention for long sequences
             return self.sliding_window_with_linear(x, mask)
 
-    def _build_causal_attn_mask(self, batch, seq_len, mask, device, dtype):
-        """Build an additive (batch*num_heads, seq, seq) or (seq, seq) causal + padding mask."""
-        causal = torch.triu(
-            torch.full((seq_len, seq_len), float("-inf"), device=device, dtype=dtype),
-            diagonal=1,
+    def _compute_sdpa(self, q, k, v, mask=None):
+        """Unified causal scaled dot-product attention for both uncached and KV-cached paths."""
+        batch, _, q_len, _ = q.shape
+        k_len = k.size(2)
+        scale = self.head_dim ** -0.5
+        attn_scores = torch.matmul(q, k.transpose(-2, -1)) * scale
+
+        causal_mask = torch.triu(
+            torch.full((q_len, k_len), float("-inf"), device=q.device, dtype=attn_scores.dtype),
+            diagonal=k_len - q_len + 1,
         )
-        if mask is None:
-            return causal
-        if mask.dtype not in (torch.bool, torch.float32, torch.float64, torch.float16, torch.bfloat16):
-            mask = mask != 0
-        if mask.dim() == 2:
-            keep = mask.bool()
-            # Per-sample mask: (batch, 1, 1, seq_len) -> broadcast to (batch, num_heads, seq_len, seq_len)
-            pad_mask = torch.zeros((batch, 1, 1, seq_len), device=device, dtype=dtype)
-            pad_mask = pad_mask.masked_fill(~keep[:, None, None, :], float("-inf"))
-            combined = causal.unsqueeze(0).unsqueeze(0) + pad_mask
-            return combined.expand(batch, self.num_heads, seq_len, seq_len).reshape(
-                batch * self.num_heads, seq_len, seq_len
-            )
-        return mask
+        attn_scores = attn_scores + causal_mask.unsqueeze(0).unsqueeze(0)
+
+        if mask is not None:
+            if mask.dtype not in (torch.bool, torch.float32, torch.float64, torch.float16, torch.bfloat16):
+                mask = mask != 0
+            if mask.dim() == 2:
+                keep = mask.bool()
+                pad_mask = torch.zeros((batch, 1, 1, keep.size(1)), device=q.device, dtype=attn_scores.dtype)
+                pad_mask = pad_mask.masked_fill(~keep[:, None, None, :], float("-inf"))
+                attn_scores = attn_scores + pad_mask[..., -k_len:]
+            elif mask.dim() == 3:
+                attn_scores = attn_scores + mask.view(batch, self.num_heads, q_len, k_len)
+            else:
+                attn_scores = attn_scores + mask
+
+        attn_weights = F.softmax(attn_scores, dim=-1)
+        if self.training:
+            attn_weights = self.attn_dropout(attn_weights)
+        attn_out = torch.matmul(attn_weights, v)
+        attn_out = attn_out.transpose(1, 2).contiguous().view(batch, q_len, self.embed_dim)
+        return self.out_proj(attn_out), attn_weights
 
     def standard_attention(self, x, mask=None, layer_idx=None):
-        # TurboQuant KV cache path: project K/V explicitly, compress, then compute attention
+        # TurboQuant KV cache path: project K/V explicitly, append/retrieve, then compute unified SDPA
         if self.kv_cache is not None and not self.training and layer_idx is not None:
             return self._cached_attention(x, mask, layer_idx)
 
         batch, seq_len, _ = x.shape
-        attn_mask = self._build_causal_attn_mask(batch, seq_len, mask, x.device, x.dtype)
-        attn_out, attn_weights = self.local_attention(x, x, x, attn_mask=attn_mask)
-        return attn_out, attn_weights
+        q = self.q_proj(x).view(batch, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(x).view(batch, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(x).view(batch, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+        return self._compute_sdpa(q, k, v, mask=mask)
 
     def _cached_attention(self, x, mask, layer_idx):
-        """Attention with TurboQuant-compressed KV cache for inference.
-
-        Projects Q/K/V explicitly, stores compressed K/V in the cache,
-        then computes scaled dot-product attention manually.
-        """
+        """Incremental attention with TurboQuant-compressed KV cache using the exact trained projections."""
         batch, seq_len, _ = x.shape
 
         q = self.q_proj(x).view(batch, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
         k = self.k_proj(x).view(batch, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
         v = self.v_proj(x).view(batch, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
 
-        # Store compressed K/V
-        self.kv_cache.store(layer_idx, k, v)
+        # Append incrementally so autoregressive decode stays O(T) rather than overwriting or duplicating
+        if hasattr(self.kv_cache, "append"):
+            self.kv_cache.append(layer_idx, k, v)
+        else:
+            self.kv_cache.store(layer_idx, k, v)
 
-        # Retrieve (decompresses on the fly)
         k, v = self.kv_cache.retrieve(layer_idx)
-
-        # Scaled dot-product attention with causal + per-sample padding mask
-        scale = self.head_dim ** -0.5
-        attn_weights = torch.matmul(q, k.transpose(-2, -1)) * scale
-        q_len, k_len = q.size(2), k.size(2)
-        causal_mask = torch.triu(
-            torch.full((q_len, k_len), float("-inf"), device=x.device, dtype=attn_weights.dtype),
-            diagonal=k_len - q_len + 1,
-        )
-        attn_weights = attn_weights + causal_mask.unsqueeze(0).unsqueeze(0)
-
-        if mask is not None:
-            if mask.dim() == 2:
-                keep = mask.bool()
-                pad_mask = torch.zeros((batch, 1, 1, keep.size(1)), device=x.device, dtype=attn_weights.dtype)
-                pad_mask = pad_mask.masked_fill(~keep[:, None, None, :], float("-inf"))
-                attn_weights = attn_weights + pad_mask[..., -k_len:]
-            else:
-                attn_weights = attn_weights + mask
-
-        attn_weights = F.softmax(attn_weights, dim=-1)
-        attn_out = torch.matmul(attn_weights, v)
-        attn_out = attn_out.transpose(1, 2).contiguous().view(batch, seq_len, self.embed_dim)
-        attn_out = self.out_proj(attn_out)
-        return attn_out, attn_weights
+        return self._compute_sdpa(q, k, v, mask=mask)
 
     def sliding_window_with_linear(self, x, mask=None):
         batch, seq_len, embed_dim = x.shape
@@ -546,16 +568,11 @@ class EfficientMultiHeadLatentAttention(nn.Module):
         if not spans or spans[-1][1] < seq_len:
             spans.append((max(0, seq_len - self.window_size), seq_len))
 
-        # Process each window with causally masked local attention
+        # Process each window with unified causal SDPA
         window_outputs = []
         for start, end in spans:
             window = x[:, start:end]
-            w_len = window.size(1)
-            win_causal = torch.triu(
-                torch.full((w_len, w_len), float("-inf"), device=window.device, dtype=window.dtype),
-                diagonal=1,
-            )
-            output, _ = self.local_attention(window, window, window, attn_mask=win_causal)
+            output, _ = self.standard_attention(window, mask=None, layer_idx=None)
             window_outputs.append(output)
 
         # Recombine windows with overlap handling
@@ -590,21 +607,24 @@ class EfficientMultiHeadLatentAttention(nn.Module):
         return output
 
     def apply_linear_attention(self, x):
-        """O(n) complexity global attention."""
+        """Normalized causal O(n) global linear attention (bounded convex combination of values)."""
         batch, seq_len, embed_dim = x.shape
 
         q = self.q_proj(x).view(batch, seq_len, self.num_heads, -1)
         k = self.k_proj(x).view(batch, seq_len, self.num_heads, -1)
         v = self.v_proj(x).view(batch, seq_len, self.num_heads, -1)
 
-        # Map to feature space for linear attention
-        q_features = self.feature_map(q)  # [batch, seq, heads, features]
-        k_features = self.feature_map(k)
+        # Strictly positive feature map for stable normalized linear attention
+        q_features = self.feature_map(q) + 1e-4  # [batch, seq, heads, features]
+        k_features = self.feature_map(k) + 1e-4
 
-        # Causal linear attention via prefix cumulative sum: O(n*d²) without future leakage
+        # Causal prefix sums for both numerator and denominator normalizer
         kv_step = k_features.unsqueeze(-1) * v.unsqueeze(-2)  # [batch, seq, heads, features, head_dim]
         kv_prefix = torch.cumsum(kv_step, dim=1)
-        output = torch.einsum('bshf,bshfd->bshd', q_features, kv_prefix)
+        k_prefix = torch.cumsum(k_features, dim=1)
+        numer = torch.einsum("bshf,bshfd->bshd", q_features, kv_prefix)
+        denom = torch.einsum("bshf,bshf->bsh", q_features, k_prefix).clamp(min=1e-6).unsqueeze(-1)
+        output = numer / denom
 
         # Reshape and project
         output = output.contiguous().view(batch, seq_len, embed_dim)
@@ -1036,13 +1056,14 @@ class MultimodalEmbedding(nn.Module):
         self.dropout = nn.Dropout(dropout)
 
     def forward(self, input_ids=None, image_features=None, audio_features=None,
-                phoneme_ids=None, video_frames=None, sensor_features=None, modality_type=None):
+                phoneme_ids=None, video_frames=None, sensor_features=None, modality_type=None,
+                position_offset: int = 0):
         embeddings = []
 
         # Text embeddings
         if input_ids is not None:
             token_emb = self.token_embeddings(input_ids)
-            pos_emb = self.position_embeddings(token_emb)
+            pos_emb = self.position_embeddings(token_emb, position_offset=position_offset)
             text_emb = token_emb + pos_emb
             embeddings.append(text_emb)
 
@@ -1405,13 +1426,14 @@ class ImpressionCoreB3Model(nn.Module):
 
     def forward(self, input_ids=None, image_features=None, audio_features=None,
                 phoneme_ids=None, modality_type=None, mask=None, attention_mask=None, labels=None,
-                time_emb=None, cond=None, use_diffusion=False):
+                time_emb=None, cond=None, use_diffusion=False, position_offset: int = 0):
         # Alias attention_mask to mask if mask is not provided
         if mask is None:
             mask = attention_mask
         # Generate multimodal embeddings
         x = self.embeddings(input_ids, image_features, audio_features, phoneme_ids,
-                           video_frames=None, sensor_features=None, modality_type=modality_type)
+                           video_frames=None, sensor_features=None, modality_type=modality_type,
+                           position_offset=position_offset)
 
         mhc_streams = max(1, int(getattr(self.config, "mhc_num_streams", 1)))
         if mhc_streams > 1:
@@ -1497,10 +1519,13 @@ class ImpressionCoreB3Model(nn.Module):
         input_ids = input_ids.to(device)
         batch_size = input_ids.size(0)
 
+        has_kv_cache = False
         for layer in self.layers:
             kv_cache = getattr(layer.attention, "kv_cache", None)
-            if kv_cache is not None and hasattr(kv_cache, "clear"):
-                kv_cache.clear()
+            if kv_cache is not None:
+                has_kv_cache = True
+                if hasattr(kv_cache, "clear"):
+                    kv_cache.clear()
 
         gen = None
         if seed is not None:
@@ -1508,14 +1533,26 @@ class ImpressionCoreB3Model(nn.Module):
             gen.manual_seed(int(seed))
 
         finished = torch.zeros(batch_size, dtype=torch.bool, device=device)
+        cached_len = 0
 
         for _ in range(max_new_tokens):
-            cond_input = (
-                input_ids[:, -self.config.max_seq_length :]
-                if input_ids.size(1) > self.config.max_seq_length
-                else input_ids
-            )
-            outputs = self.forward(input_ids=cond_input)
+            if has_kv_cache and 0 < cached_len < self.config.max_seq_length:
+                outputs = self.forward(input_ids=input_ids[:, -1:], position_offset=cached_len)
+                cached_len += 1
+            else:
+                if has_kv_cache and cached_len >= self.config.max_seq_length:
+                    for layer in self.layers:
+                        kv_cache = getattr(layer.attention, "kv_cache", None)
+                        if kv_cache is not None and hasattr(kv_cache, "clear"):
+                            kv_cache.clear()
+                cond_input = (
+                    input_ids[:, -self.config.max_seq_length :]
+                    if input_ids.size(1) > self.config.max_seq_length
+                    else input_ids
+                )
+                outputs = self.forward(input_ids=cond_input, position_offset=0)
+                if has_kv_cache:
+                    cached_len = cond_input.size(1)
             logits = outputs["logits"][:, -1, :].float()
 
             if temperature <= 0.0:

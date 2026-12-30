@@ -188,12 +188,14 @@ class AIEnhancedIDSCore:
             conn.commit()
     
     def _load_knowledge_graph(self):
-        """Load or create knowledge graph"""
-        if self.knowledge_graph_path.exists():
+        """Load or create knowledge graph from safe JSON cache (no pickle deserialization)."""
+        from networkx.readwrite import json_graph
+        json_path = self.knowledge_graph_path.with_suffix('.json')
+        if json_path.exists():
             try:
-                with open(self.knowledge_graph_path, 'rb') as f:
-                    self.knowledge_graph = pickle.load(f)
-                logger.info("📊 Knowledge graph loaded from cache")
+                with open(json_path, 'r', encoding='utf-8') as f:
+                    self.knowledge_graph = json_graph.node_link_graph(json.load(f), directed=True)
+                logger.info("📊 Knowledge graph loaded from JSON cache")
             except Exception as e:
                 logger.warning(f"Failed to load knowledge graph: {e}")
                 self.knowledge_graph = nx.DiGraph()
@@ -201,11 +203,13 @@ class AIEnhancedIDSCore:
             self.knowledge_graph = nx.DiGraph()
     
     def _save_knowledge_graph(self):
-        """Save knowledge graph to cache"""
+        """Save knowledge graph to safe JSON cache."""
+        from networkx.readwrite import json_graph
         try:
-            with open(self.knowledge_graph_path, 'wb') as f:
-                pickle.dump(self.knowledge_graph, f)
-            logger.info("📊 Knowledge graph saved to cache")
+            json_path = self.knowledge_graph_path.with_suffix('.json')
+            with open(json_path, 'w', encoding='utf-8') as f:
+                json.dump(json_graph.node_link_data(self.knowledge_graph), f)
+            logger.info("📊 Knowledge graph saved to JSON cache")
         except Exception as e:
             logger.error(f"Failed to save knowledge graph: {e}")
     

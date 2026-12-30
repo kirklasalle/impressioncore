@@ -43,25 +43,36 @@ except ImportError as e:
     PIPELINE_AVAILABLE = False
     create_pipeline = None
 
-# Import route blueprints
-try:
-    from interfaces.web.routes import web as web_blueprint
-    from interfaces.web.routes.configuration import config_bp
-    from interfaces.web.routes.tokenizer_training import tokenizer_training_bp
-    from interfaces.web.routes.model_visualization import model_viz as model_viz_bp
-    from interfaces.web.routes.training_visualization import training_viz as training_viz_bp
-    from interfaces.web.routes.deployment import deployment_bp
-    from interfaces.web.routes.training_routes import training_bp
-    from interfaces.web.routes.model_definition import model_definition as model_definition_bp
-    from interfaces.web.routes.metrics import metrics_bp
-    from interfaces.web.routes.builder import builder_bp
-    from interfaces.web.routes.builder_views import builder_views_bp
-    from interfaces.web.routes.workbench import workbench_bp
-    WEB_BLUEPRINT_AVAILABLE = True
-except ImportError as e:
-    print(f"Warning: Route blueprints not fully available: {e}")
-    WEB_BLUEPRINT_AVAILABLE = False
-    web_blueprint = None
+# Import route blueprints individually so an optional/untracked module
+# (e.g. gitignored src/deployment) never disables the core Builder blueprints.
+web_blueprint = None
+_OPTIONAL_BLUEPRINTS = []
+_BLUEPRINT_SPECS = [
+    ("web", "interfaces.web.routes", "web"),
+    ("config_bp", "interfaces.web.routes.configuration", "config_bp"),
+    ("tokenizer_training_bp", "interfaces.web.routes.tokenizer_training", "tokenizer_training_bp"),
+    ("model_viz_bp", "interfaces.web.routes.model_visualization", "model_viz"),
+    ("training_viz_bp", "interfaces.web.routes.training_visualization", "training_viz"),
+    ("deployment_bp", "interfaces.web.routes.deployment", "deployment_bp"),
+    ("training_bp", "interfaces.web.routes.training_routes", "training_bp"),
+    ("model_definition_bp", "interfaces.web.routes.model_definition", "model_definition"),
+    ("metrics_bp", "interfaces.web.routes.metrics", "metrics_bp"),
+    ("builder_bp", "interfaces.web.routes.builder", "builder_bp"),
+    ("builder_views_bp", "interfaces.web.routes.builder_views", "builder_views_bp"),
+    ("workbench_bp", "interfaces.web.routes.workbench", "workbench_bp"),
+]
+import importlib as _importlib
+for _alias, _mod_name, _attr in _BLUEPRINT_SPECS:
+    try:
+        _mod = _importlib.import_module(_mod_name)
+        _bp = getattr(_mod, _attr)
+        if _alias == "web":
+            web_blueprint = _bp
+        else:
+            _OPTIONAL_BLUEPRINTS.append((_alias, _bp))
+    except ImportError as e:
+        print(f"Warning: Blueprint '{_alias}' unavailable ({_mod_name}): {e}")
+WEB_BLUEPRINT_AVAILABLE = bool(web_blueprint or _OPTIONAL_BLUEPRINTS)
 
 def create_app() -> Flask:
     log_dir = Path(project_root) / 'logs'
@@ -73,10 +84,35 @@ def create_app() -> Flask:
     enforce_data_drive()
     app = Flask(__name__)
     import secrets
-    app.secret_key = os.environ.get('FLASK_SECRET_KEY') or secrets.token_hex(32)
+    raw_secret = (os.environ.get('FLASK_SECRET_KEY') or '').strip()
+    if not raw_secret or raw_secret.lower() in {'impressioncore-secret', 'changeme', 'secret', 'dev'}:
+        if raw_secret:
+            logger.warning("Ignoring weak/placeholder FLASK_SECRET_KEY; generating ephemeral 256-bit key.")
+        raw_secret = secrets.token_hex(32)
+    app.secret_key = raw_secret
     
     # Enable CORS for API endpoints using centralized origin allowlist
-    CORS(app, resources={r"/api/*": {"origins": get_allowed_origins()}}, supports_credentials=True)
+    CORS(
+        app,
+        resources={
+            r"/api/*": {"origins": get_allowed_origins()},
+            r"/training/api/*": {"origins": get_allowed_origins()},
+            r"/tokenizer/*": {"origins": get_allowed_origins()},
+        },
+        supports_credentials=True,
+    )
+
+    _PROTECTED_PREFIXES = ("/api/", "/training/api/", "/tokenizer/")
+    _PUBLIC_POST_PATHS = frozenset({"/login", "/logout"})
+
+    def _requires_builder_auth(path: str, method: str) -> bool:
+        if method == "OPTIONS":
+            return False
+        if path.startswith(_PROTECTED_PREFIXES):
+            return True
+        if method not in {"GET", "HEAD"} and path not in _PUBLIC_POST_PATHS:
+            return True
+        return False
 
     # Request Trace and API key enforcement hooks
     @app.before_request
@@ -84,7 +120,7 @@ def create_app() -> Flask:
         g.start_time = time.time()
         logger.info(f"Trace Request: {request.remote_addr} - {request.method} {request.path}")
         api_key = os.environ.get("IMPRESSIONCORE_API_KEY", "").strip()
-        if request.path.startswith("/api/") and request.method != "OPTIONS":
+        if _requires_builder_auth(request.path, request.method):
             supplied = request.headers.get("X-API-Key", "")
             has_key = bool(api_key) and bool(supplied) and hmac.compare_digest(supplied.encode(), api_key.encode())
             if not has_key and "user" not in session:
@@ -126,27 +162,22 @@ def create_app() -> Flask:
 
     # Inject variables/states into builder blueprint module
     if WEB_BLUEPRINT_AVAILABLE:
-        import interfaces.web.routes.builder as builder_module
-        builder_module.pipeline = pipeline
-        builder_module.project_root = project_root
-        builder_module.builder_client_dist = builder_client_dist
-        builder_module.has_builder_react = has_builder_react
-        builder_module.builder_client_assets = builder_client_assets
+        try:
+            import interfaces.web.routes.builder as builder_module
+            builder_module.pipeline = pipeline
+            builder_module.project_root = project_root
+            builder_module.builder_client_dist = builder_client_dist
+            builder_module.has_builder_react = has_builder_react
+            builder_module.builder_client_assets = builder_client_assets
+        except ImportError as e:
+            logger.warning(f"Builder module state injection skipped: {e}")
 
-    # Register route blueprints
-    if WEB_BLUEPRINT_AVAILABLE and web_blueprint:
-        app.register_blueprint(web_blueprint)
-        app.register_blueprint(config_bp)
-        app.register_blueprint(tokenizer_training_bp)
-        app.register_blueprint(model_viz_bp)
-        app.register_blueprint(training_viz_bp)
-        app.register_blueprint(deployment_bp)
-        app.register_blueprint(training_bp)
-        app.register_blueprint(model_definition_bp)
-        app.register_blueprint(metrics_bp)
-        app.register_blueprint(builder_bp)
-        app.register_blueprint(builder_views_bp)
-        app.register_blueprint(workbench_bp)
+    # Register available route blueprints
+    if WEB_BLUEPRINT_AVAILABLE:
+        if web_blueprint is not None:
+            app.register_blueprint(web_blueprint)
+        for _alias, _bp in _OPTIONAL_BLUEPRINTS:
+            app.register_blueprint(_bp)
 
         # Alias blueprint endpoints to unprefixed names for legacy templates.
         for rule in app.url_map.iter_rules():

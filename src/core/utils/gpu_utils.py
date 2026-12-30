@@ -247,9 +247,10 @@ def verify_cuda_installation() -> Tuple[bool, str]:
                 if process.returncode != 0:
                     return False, "NVIDIA driver not working properly. Check nvidia-smi output."
             else:
-                # Linux - use lspci
-                process = subprocess.run(["lspci", "|", "grep", "-i", "nvidia"], stdout=subprocess.PIPE, shell=True, text=True)
-                if not process.stdout:
+                # Linux - use lspci without shell=True
+                process = subprocess.run(["lspci"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, shell=False)
+                has_nvidia = any("nvidia" in line.lower() for line in (process.stdout or "").splitlines())
+                if not has_nvidia:
                     return False, "NVIDIA driver not detected. Ensure drivers are installed."
         except Exception as e:
             return False, f"Error checking NVIDIA driver: {e}"

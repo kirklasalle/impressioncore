@@ -849,19 +849,52 @@ impl NativeBiometricEngine {
             (0, 0, width, height)
         };
 
-        // Bilinear resize to [1, 3, 112, 112] RGB normalized ((v - 127.5) / 128.0)
+        // True bilinear resize to [1, 3, 112, 112] RGB normalized ((v - 127.5) / 128.0)
         const DST: usize = 112;
         let mut nchw = vec![0.0f32; 3 * DST * DST];
+        let max_x = (x0 + cw - 1) as i32;
+        let max_y = (y0 + ch - 1) as i32;
+        let min_x = x0 as i32;
+        let min_y = y0 as i32;
+        let stride_w = width as usize;
+
         for dy in 0..DST {
-            let sy = (y0 as f32) + ((dy as f32 + 0.5) / (DST as f32)) * (ch as f32) - 0.5;
-            let iy = (sy.floor() as i32).clamp(y0 as i32, (y0 + ch - 1) as i32) as usize;
+            let sy = ((y0 as f32) + ((dy as f32 + 0.5) / (DST as f32)) * (ch as f32) - 0.5)
+                .clamp(min_y as f32, max_y as f32);
+            let iy0 = (sy.floor() as i32).clamp(min_y, max_y) as usize;
+            let iy1 = ((iy0 as i32) + 1).clamp(min_y, max_y) as usize;
+            let fy = sy - (iy0 as f32);
+
             for dx in 0..DST {
-                let sx = (x0 as f32) + ((dx as f32 + 0.5) / (DST as f32)) * (cw as f32) - 0.5;
-                let ix = (sx.floor() as i32).clamp(x0 as i32, (x0 + cw - 1) as i32) as usize;
-                let px_idx = (iy * (width as usize) + ix) * 4;
-                let b = bgra[px_idx] as f32;
-                let g = bgra[px_idx + 1] as f32;
-                let r = bgra[px_idx + 2] as f32;
+                let sx = ((x0 as f32) + ((dx as f32 + 0.5) / (DST as f32)) * (cw as f32) - 0.5)
+                    .clamp(min_x as f32, max_x as f32);
+                let ix0 = (sx.floor() as i32).clamp(min_x, max_x) as usize;
+                let ix1 = ((ix0 as i32) + 1).clamp(min_x, max_x) as usize;
+                let fx = sx - (ix0 as f32);
+
+                let i00 = (iy0 * stride_w + ix0) * 4;
+                let i10 = (iy0 * stride_w + ix1) * 4;
+                let i01 = (iy1 * stride_w + ix0) * 4;
+                let i11 = (iy1 * stride_w + ix1) * 4;
+
+                let w00 = (1.0 - fx) * (1.0 - fy);
+                let w10 = fx * (1.0 - fy);
+                let w01 = (1.0 - fx) * fy;
+                let w11 = fx * fy;
+
+                let b = bgra[i00] as f32 * w00
+                    + bgra[i10] as f32 * w10
+                    + bgra[i01] as f32 * w01
+                    + bgra[i11] as f32 * w11;
+                let g = bgra[i00 + 1] as f32 * w00
+                    + bgra[i10 + 1] as f32 * w10
+                    + bgra[i01 + 1] as f32 * w01
+                    + bgra[i11 + 1] as f32 * w11;
+                let r = bgra[i00 + 2] as f32 * w00
+                    + bgra[i10 + 2] as f32 * w10
+                    + bgra[i01 + 2] as f32 * w01
+                    + bgra[i11 + 2] as f32 * w11;
+
                 let spatial = dy * DST + dx;
                 nchw[spatial] = (r - 127.5) / 128.0;
                 nchw[DST * DST + spatial] = (g - 127.5) / 128.0;

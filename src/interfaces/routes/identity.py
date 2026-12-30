@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import os
 from pathlib import Path
 from typing import Any
 
@@ -47,10 +48,16 @@ def _resolve_confined_dataset_dir(base_dir: Path, speaker_name: str) -> Path:
     return candidate
 
 
+_MAX_IMAGE_B64_CHARS = 14_000_000
+_MAX_DEPTH_B64_CHARS = 2_000_000
+_MAX_AUDIO_B64_CHARS = 14_000_000
+
+
 def get_vault() -> OfficialVirtualIDVault:
     vault = getattr(api_state, "virtual_id_vault", None)
     if vault is None:
-        vault = OfficialVirtualIDVault(_DEFAULT_VAULT_DB)
+        passphrase = os.environ.get("IMPRESSIONCORE_VAULT_PASSPHRASE") or None
+        vault = OfficialVirtualIDVault(_DEFAULT_VAULT_DB, passphrase=passphrase)
         api_state.virtual_id_vault = vault
     return vault
 
@@ -72,6 +79,8 @@ def get_voice_registry() -> SovereignVoiceRegistry:
 
 
 def _decode_bgr_image(image_b64: str) -> np.ndarray:
+    if len(image_b64) > _MAX_IMAGE_B64_CHARS:
+        raise ValueError("image_b64 exceeds maximum allowed payload size")
     raw = image_b64.split(",", 1)[1] if "," in image_b64 else image_b64
     buf = np.frombuffer(base64.b64decode(raw), dtype=np.uint8)
     img = cv2.imdecode(buf, cv2.IMREAD_COLOR)
@@ -81,14 +90,25 @@ def _decode_bgr_image(image_b64: str) -> np.ndarray:
 
 
 def _decode_depth_array(depth_b64: str, shape: list[int] | None) -> np.ndarray:
+    if len(depth_b64) > _MAX_DEPTH_B64_CHARS:
+        raise ValueError("depth_b64 exceeds maximum allowed payload size")
     if not shape or len(shape) != 2:
         raise ValueError("depth_shape must be [height, width]")
+    h, w = int(shape[0]), int(shape[1])
+    if h <= 0 or w <= 0 or h * w > 2_000_000:
+        raise ValueError("depth_shape dimensions out of allowed range")
     raw = base64.b64decode(depth_b64)
     arr = np.frombuffer(raw, dtype=np.uint16)
-    expected = int(shape[0]) * int(shape[1])
+    expected = h * w
     if arr.size != expected:
         raise ValueError("depth buffer size mismatch")
-    return arr.reshape(int(shape[0]), int(shape[1]))
+    return arr.reshape(h, w)
+
+
+def _decode_audio_pcm16(audio_pcm16_b64: str) -> bytes:
+    if len(audio_pcm16_b64) > _MAX_AUDIO_B64_CHARS:
+        raise ValueError("audio_pcm16_b64 exceeds maximum allowed payload size")
+    return base64.b64decode(audio_pcm16_b64)
 
 
 def _resolve_live_sensor_media() -> tuple[np.ndarray | None, np.ndarray | None]:
@@ -169,11 +189,20 @@ def _evaluate_liveness(
         return score >= 0.6, False, "kinect_3d_depth_veto", img
 
     if challenge_id:
+        if img is None:
+            return False, False, "active_challenge_requires_visual_media", None
+        h, w = img.shape[:2]
+        roi = tuple(bbox) if bbox and len(bbox) == 4 else (0, 0, w, h)
+        passive = get_liveness_detector().check_liveness(img, roi)
+        if not passive.is_live:
+            return False, False, "active_challenge_failed_passive_rgb", img
+
         resolved_transcript = spoken_transcript
-        if not resolved_transcript and audio_pcm16_b64:
+        if audio_pcm16_b64:
+            pcm_bytes = _decode_audio_pcm16(audio_pcm16_b64)
             stt = getattr(api_state, "stt_service", None)
-            if stt is not None and hasattr(stt, "transcribe_pcm16"):
-                stt_res = stt.transcribe_pcm16(base64.b64decode(audio_pcm16_b64))
+            if stt is not None and getattr(stt, "model_loaded", False) and hasattr(stt, "transcribe_pcm16"):
+                stt_res = stt.transcribe_pcm16(pcm_bytes)
                 resolved_transcript = stt_res.get("text") or ""
         chal_res = get_challenge_manager().verify_challenge(
             challenge_id,
@@ -315,15 +344,16 @@ async def enroll_virtual_id(req: EnrollRequest) -> dict[str, Any]:
             detail=f"Liveness check rejected enrollment (method={method}, depth_veto={depth_veto})",
         )
 
-    face_vec = req.face_embedding
-    if face_vec is None and decoded_img is not None:
-        face_vec = _face_encoder.encode(decoded_img, bbox=req.bbox)["embedding"]
-    if face_vec is None:
-        raise HTTPException(status_code=400, detail="Provide image_b64, face_embedding, or active use_live_sensor")
+    if decoded_img is None:
+        raise HTTPException(status_code=400, detail="Provide image_b64 or active use_live_sensor (raw vectors disallowed)")
+    face_vec = _face_encoder.encode(decoded_img, bbox=req.bbox)["embedding"]
 
-    voice_vec = req.voiceprint
-    if voice_vec is None and req.audio_pcm16_b64:
-        voice_vec = _voice_encoder.encode_pcm16(base64.b64decode(req.audio_pcm16_b64))["embedding"]
+    voice_vec = None
+    if req.audio_pcm16_b64:
+        try:
+            voice_vec = _voice_encoder.encode_pcm16(_decode_audio_pcm16(req.audio_pcm16_b64))["embedding"]
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     try:
         return get_vault().enroll_identity(
@@ -366,21 +396,23 @@ async def verify_virtual_id(req: VerifyRequest) -> dict[str, Any]:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    face_vec = req.face_embedding
-    if face_vec is None and decoded_img is not None:
-        face_vec = _face_encoder.encode(decoded_img, bbox=req.bbox)["embedding"]
+    face_vec = _face_encoder.encode(decoded_img, bbox=req.bbox)["embedding"] if decoded_img is not None else None
 
-    voice_vec = req.voiceprint
-    if voice_vec is None and req.audio_pcm16_b64:
-        voice_vec = _voice_encoder.encode_pcm16(base64.b64decode(req.audio_pcm16_b64))["embedding"]
+    voice_vec = None
+    if req.audio_pcm16_b64:
+        try:
+            voice_vec = _voice_encoder.encode_pcm16(_decode_audio_pcm16(req.audio_pcm16_b64))["embedding"]
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    # Server policy unconditionally requires all enrolled biometric modalities (never trust client MFA downgrade).
     result = get_vault().verify_identity(
         req.did,
         face_embedding=face_vec,
         voiceprint=voice_vec,
         liveness_passed=liveness_ok,
         depth_veto=depth_veto,
-        require_enrolled_modalities=not req.allow_single_factor_fallback,
+        require_enrolled_modalities=True,
     )
     result["liveness_method"] = method
     return result
@@ -401,7 +433,7 @@ async def revoke_virtual_id(did: str) -> dict[str, Any]:
 @router.post("/v1/voice/dataset/clip")
 async def add_voice_dataset_clip(req: VoiceClipRequest) -> dict[str, Any]:
     try:
-        pcm = base64.b64decode(req.audio_pcm16_b64)
+        pcm = _decode_audio_pcm16(req.audio_pcm16_b64)
         ds_dir = _resolve_confined_dataset_dir(_DEFAULT_VOICE_DATASETS_DIR, req.speaker_name)
         curator = VoiceDatasetCurator(ds_dir, speaker_name=req.speaker_name)
         return curator.add_clip(

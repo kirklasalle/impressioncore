@@ -309,4 +309,6 @@ app.include_router(identity.router)
 app.include_router(lora.router)
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="127.0.0.1", port=8000, log_config=None, access_log=False)
+    _host = os.environ.get("IMPRESSIONCORE_RUNTIME_HOST", "127.0.0.1")
+    _port = int(os.environ.get("IMPRESSIONCORE_RUNTIME_PORT", "8000"))
+    uvicorn.run(app, host=_host, port=_port, log_config=None, access_log=False)

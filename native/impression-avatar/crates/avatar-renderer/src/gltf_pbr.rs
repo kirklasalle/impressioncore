@@ -82,11 +82,16 @@ impl ImportedGltfAvatar {
 
 pub fn discover_glb_files(repo_root: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
-    let dirs = [
+    let mut dirs = vec![
         repo_root.join("static").join("avatars"),
         repo_root.join("models").join("avatars"),
-        PathBuf::from(r"D:\Projects\OpenAvatarStudio\checks"),
     ];
+    if let Ok(oa_dir) = std::env::var("IMPRESSIONCORE_OPENAVATAR_DIR") {
+        dirs.push(PathBuf::from(oa_dir).join("checks"));
+    }
+    if let Some(parent) = repo_root.parent() {
+        dirs.push(parent.join("OpenAvatarStudio").join("checks"));
+    }
     for dir in dirs {
         if let Ok(entries) = fs::read_dir(&dir) {
             for entry in entries.flatten() {

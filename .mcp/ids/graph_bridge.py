@@ -15,13 +15,13 @@ Sacred Covenant Compliance: ACTIVE
 1B Parameter Foundation (GTX 1050 Ti) Optimized: YES
 """
 
-import os
 import ast
 import logging
-import pickle
-import networkx as nx
+import os
 from pathlib import Path
-from typing import Dict, List, Any, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional
+
+import networkx as nx
 
 # Setup logging
 logger = logging.getLogger("ids-graph-bridge")
@@ -43,21 +43,29 @@ class GraphBridge:
         logger.info(f"🕸️ GraphBridge initialized at {root_path}")
         
     def save_graph(self):
-        """Persist the graph to disk."""
+        """Persist the graph to disk as safe JSON (never pickle)."""
+        import json
+        from networkx.readwrite import json_graph
         try:
-            with open(self.cache_path, 'wb') as f:
-                pickle.dump(self.graph, f)
-            logger.info(f"💾 Graph persisted to {self.cache_path}")
+            json_path = self.cache_path.with_suffix('.json')
+            data = json_graph.node_link_data(self.graph)
+            with open(json_path, 'w', encoding='utf-8') as f:
+                json.dump(data, f)
+            logger.info(f"💾 Graph persisted to {json_path}")
         except Exception as e:
             logger.error(f"Failed to save graph: {e}")
 
     def load_graph(self) -> bool:
-        """Load the graph from disk if it exists."""
-        if self.cache_path.exists():
+        """Load the graph from JSON cache if present (fails closed on legacy pickle files)."""
+        import json
+        from networkx.readwrite import json_graph
+        json_path = self.cache_path.with_suffix('.json')
+        if json_path.exists():
             try:
-                with open(self.cache_path, 'rb') as f:
-                    self.graph = pickle.load(f)
-                logger.info(f"📂 Graph loaded from {self.cache_path}")
+                with open(json_path, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                self.graph = json_graph.node_link_graph(data, directed=True)
+                logger.info(f"📂 Graph loaded from {json_path}")
                 return True
             except Exception as e:
                 logger.error(f"Failed to load graph: {e}")

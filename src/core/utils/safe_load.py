@@ -60,26 +60,13 @@ def safe_torch_load(
 
     if not weights_only:
         logger.warning(
-            "Loading checkpoint with weights_only=False (unsafe): %s", path
+            "Loading checkpoint with weights_only=False (explicitly requested; unsafe for untrusted files): %s",
+            path,
         )
 
-    try:
-        return torch.load(
-            str(path),
-            map_location=map_location,
-            weights_only=weights_only,
-        )
-    except Exception as exc:
-        if weights_only:
-            logger.warning(
-                "weights_only=True failed for %s (%s). "
-                "Retrying with weights_only=False — audit this file!",
-                path,
-                exc,
-            )
-            return torch.load(
-                str(path),
-                map_location=map_location,
-                weights_only=False,
-            )
-        raise
+    # Fail closed when weights_only=True — never silently downgrade to pickle RCE (CVE-2025-32434).
+    return torch.load(
+        str(path),
+        map_location=map_location,
+        weights_only=weights_only,
+    )
