@@ -3,6 +3,20 @@
 All notable changes to the ImpressionCore project are documented in this file.
 
 
+## [1.1.0] - 2026-12-29
+
+### Standalone Native Rust + C++20 Living Avatar (`bin/impression-avatar.exe`, Milestones 1–4) & Baseline Audit Hardening
+
+- **Part A Pre-Build Audit Hardening (`src/core/utils/runtime_env.py`, `src/vision/biometric_encoders.py`, `src/core/security/identity/virtual_id_vault.py`, `src/interfaces/routes/identity.py`, `src/intelligence/voice_cloning_pipeline.py`, `src/intelligence/lora_adapter_pipeline.py`, `agent0core/core/llama_cpp_supervisor.py`):** Routed runtime temp/scratch/Cargo directories to `G:\ImpressionCore_Runtime` (`HW-01`), added 50-file TTS ring-buffer pruning, added Win32 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` child containment (`ARCH-01`), pinned `LlamaCppSupervisor.max_slots = 1`, banned `"."`/`".."` slugs + enforced directory/extension confinement (`SEC-01`), cropped ArcFace `112x112` tightly to `bbox` face ROI (`CORR-02`), and enforced server-only liveness + `sovereign_multimodal` Face+Voice verification (`SEC-02`, **14/14** pytest in `test_part_a_audit_hardening.py`).
+- **Milestones 1–3 Native C++20 DLLs & 60 FPS `wgpu`/`egui` Dual-Avatar Engine (`src/dev_tools/tools/kinect_bridge_enhanced.*`, `src/dev_tools/tools/ic_media_ort_bridge.*`, `native/impression-avatar/`):**
+  - Built `bin/kinect_bridge_enhanced.dll` v3 (`1936`-byte `KinectNativeFrameV3` ABI, dynamic resolution stride, atomic 20-joint skeleton + 121-pt Candide-3 linkage, pure `INuiSensor` COM lifecycle, and `ReadAudioSamplesPCM16` 16 kHz hardware-AEC 4-mic DMO stream).
+  - Built `bin/ic_media_ort_bridge.dll` v2 (MediaFoundation universal UVC RGB camera discovery/capture, RGB 52-blendshape analyzer, dynamic `OrtGetApiBase()->GetApi(14)` CPU inference for 512-D `w600k_mbf.onnx` + 256-D `voxceleb_resnet34_LM.onnx`, and dedicated-thread Win32 WASAPI speaker/microphone streaming).
+  - Fixed Win32 main-thread `OleInitialize` `RPC_E_CHANGED_MODE` conflict by replacing caller-thread `COINIT_MULTITHREADED` with balanced `STA` `ScopedComApartment` while isolating WASAPI inside dedicated `MTA` audio threads.
+  - Built standalone Rust workspace (`avatar-core`, `kinect-ffi`, `media-onnx`, `avatar-renderer`, `duplex-engine`, `avatar-app`) with biological `TrueGaze` (`HCEP` / `SkyrimTrueGaze` Law-8-neutral solver), FP32 `wgpu` Vulkan Dual-Avatar rendering (**Mode A** `.glb`/`.vrm` 3D Digital Twin + **Mode B** 32x32 3D UV Official Virtual ID Likeness Mesh), Windows DPAPI vault helpers, and one-key **`F11`** toggle between **Desktop Studio** and **Borderless DWM Transparent Companion Overlay** (strictly zero purple/violet palette; sensors OFF at boot).
+- **Milestone 4 Zero-Disk Full-Duplex Speech, CUDA `llama-server` SSE & Confined `.mcp` Dispatch (`crates/duplex-engine`, `crates/avatar-app`, `launch_native_avatar.bat`):** Added persistent zero-disk `piper.exe --output_raw` (`22,050 Hz` PCM16 piped directly to Win32 WASAPI shared-mode speaker output with `< 2 ms` `AudioOutFlushBargeIn` hardware flush and RMS-locked viseme clock), streaming VAD + warm CPU `faster_whisper` int8 worker, `Qwen3-1.7B-Q4_K_M` HTTP/1.1 SSE token streamer with `<think>` filter + clause chunker, `SAFE_LLM_NEXUS_COMMANDS` allowlist sandbox, and `.mcp`-confined JSON-RPC 2.0 stdio client.
+- **Verification:** `cargo clippy --workspace --all-targets -- -D warnings` **0 warnings**, **15/15** Rust unit tests passed, GTX 1050 Ti Vulkan headless Dual-Avatar smoke rendered 4 passes in **2.28 ms**, and live Win32 `launch_native_avatar.bat --window-smoke` (`OleInitialize` + `wgpu` + `egui` Studio <-> `F11` DWM Transparent Overlay) rendered **16 live frames** cleanly.
+
+
 ## [1.0.11] - 2026-12-29
 
 ### Passive Kinect Readiness Detection, Truthful Capture Lifecycle & Live NVML VRAM Telemetry

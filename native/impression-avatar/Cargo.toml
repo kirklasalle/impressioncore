@@ -5,6 +5,7 @@ members = [
     "crates/kinect-ffi",
     "crates/media-onnx",
     "crates/avatar-renderer",
+    "crates/duplex-engine",
     "crates/avatar-app",
 ]
 

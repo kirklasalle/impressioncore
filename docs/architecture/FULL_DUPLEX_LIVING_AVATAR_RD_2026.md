@@ -301,3 +301,15 @@ Provisioned gitignored local runtime binaries & weights on Kirk's workstation (`
 - `pytest -v` (`test_phase0`..`test_phase6`, 7 suites): **37 passed** (0 failed, `26.98s`).
 - `pytest -q -m "not slow and not integration" src/tests/core/`: **634 passed** (0 failed, `71.50s`).
 - Live Hardware Verifier (`scripts/verify_workstation_live.py`): Kinect `Full (C+D+S+A)` + `Live 4-mic INuiAudioBeam + DMO AEC initialized`, warm Piper `322.8 ms` (`0 MiB` VRAM), `insightface_onnx_512d` + `wespeaker_onnx` 256-D (`243.8 ms`), Mode B `photoreal_portrait_cpu` (`7.65 ms/frame`), and `Qwen3-1.7B-Q4_K_M` CUDA (`1,743 MiB` VRAM).
+
+---
+
+## 14. Standalone Native Rust + C++20 Living Avatar Engine (`v1.1.0`, Milestones 1–4)
+
+- **Architecture:** Clean split between Python Model Builder/training tools and the standalone real-time native executable (`bin/impression-avatar.exe`, built from `native/impression-avatar/` with Cargo/temp pinned to `G:\ImpressionCore_Runtime`).
+- **C++20 Hardware & Audio Muscle (`bin/kinect_bridge_enhanced.dll` v3 + `bin/ic_media_ort_bridge.dll` v2):**
+  - Balanced `STA` `ScopedComApartment` (`COINIT_APARTMENTTHREADED`) on caller threads so Win32 `winit` `OleInitialize` drag-and-drop/clipboard succeeds cleanly, while Win32 WASAPI shared-mode speaker playback (`AudioOut*` with `< 2 ms` `AudioOutFlushBargeIn`) and 16 kHz WASAPI microphone capture (`WasapiMic*`) run inside dedicated `MTA` worker threads.
+  - Supports both Xbox 360 Kinect v1 (`KinectNativeFrameV3` 1936-byte zero-copy ABI + 16 kHz 4-mic hardware-AEC `ReadAudioSamplesPCM16`) and any universal MediaFoundation UVC RGB camera (`Uvc*` + `AnalyzeRgbFaceBlendshapes52`), plus dynamic CPU `onnxruntime.dll` v14 (`w600k_mbf.onnx` 512-D ArcFace + `voxceleb_resnet34_LM.onnx` 256-D WeSpeaker).
+- **Rust `wgpu` + `egui` + `duplex-engine` Spine:**
+  - Locked 60 FPS Vulkan FP32 Dual-Avatar renderer (`2.28 ms` for 4 offscreen passes on GTX 1050 Ti) driving **Mode A** (`.glb`/`.vrm` + procedural 52-blendshape + `TrueGaze` 3D Digital Twin) and **Mode B** (32x32 3D UV Official Virtual ID Likeness Mesh), with one-key **`F11`** toggle between **Desktop Studio** and **Borderless DWM Transparent Companion Overlay**.
+  - Zero-disk persistent `piper.exe --output_raw` (`22,050 Hz` PCM16 -> WASAPI speaker queue + RMS viseme clock), streaming VAD + warm CPU `faster_whisper` int8 worker, `llama-server.exe` (`Qwen3-1.7B-Q4_K_M`) HTTP/1.1 SSE token streaming with `<think>` stripping, `SAFE_LLM_NEXUS_COMMANDS` allowlist, Win32 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` process containment, and `.mcp`-confined JSON-RPC 2.0 stdio dispatch.

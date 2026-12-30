@@ -928,9 +928,11 @@ dependencies = [
  "egui-winit",
  "impression-avatar-core",
  "impression-avatar-renderer",
+ "impression-duplex-engine",
  "impression-kinect-ffi",
  "impression-media-onnx",
  "pollster",
+ "serde_json",
  "wgpu",
  "winit",
 ]
@@ -947,6 +949,16 @@ dependencies = [
  "impression-avatar-core",
  "serde_json",
  "wgpu",
+]
+
+[[package]]
+name = "impression-duplex-engine"
+version = "0.1.0"
+dependencies = [
+ "impression-avatar-core",
+ "impression-kinect-ffi",
+ "impression-media-onnx",
+ "serde_json",
 ]
 
 [[package]]

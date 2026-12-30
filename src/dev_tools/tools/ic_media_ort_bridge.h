@@ -1,8 +1,12 @@
 /**
- * ImpressionCore Universal UVC RGB Camera & ONNX Runtime Bridge v1.0 — C ABI Header
- * =================================================================================
- * Pure Windows 10 MediaFoundation UVC webcam discovery/capture + dynamic ORT v14
- * CPU inference engine (`0 MiB` VRAM, zero Kinect SDK runtime dependency).
+ * ImpressionCore Universal UVC RGB Camera, WASAPI Duplex Audio & ONNX Runtime Bridge v2.0
+ * =======================================================================================
+ * - STA-safe COM initialization (never conflicts with Win32 `OleInitialize` / `winit` UI).
+ * - Passive & active Windows Media Foundation UVC webcam capture + 52-blendshape analyzer.
+ * - Dedicated-thread Win32 WASAPI Low-Latency Speaker Output (auto-resampling 22.05 kHz
+ *   zero-disk Piper raw PCM16, `<2 ms` Barge-In Flush, live speaker RMS & queue clock) +
+ *   WASAPI 16 kHz Mono Microphone Capture fallback for non-Kinect cameras.
+ * - Dynamic `onnxruntime.dll` v14 CPU inference (`0 MiB` VRAM).
  */
 
 #pragma once
@@ -74,6 +78,17 @@ ICMO_API int OrtBridgeRunFloat32(
     int64_t* outActualElements
 );
 ICMO_API const char* OrtBridgeGetLastError(void);
+
+// 3. Dedicated-Thread Win32 WASAPI Speaker Playback & 16 kHz Microphone Capture (v2.0)
+ICMO_API int AudioOutOpen(int32_t sampleRateHz);
+ICMO_API int AudioOutQueuePcm16(const int16_t* samples, int32_t sampleCount);
+ICMO_API void AudioOutFlushBargeIn(void);
+ICMO_API int AudioOutGetStatus(int32_t* outIsPlaying, int32_t* outQueuedMs, float* outSpeakerRms);
+ICMO_API void AudioOutClose(void);
+
+ICMO_API int WasapiMicOpen(int32_t sampleRateHz);
+ICMO_API int WasapiMicReadPcm16(int16_t* outSamples, int32_t maxSamples, float* outMicRms);
+ICMO_API void WasapiMicClose(void);
 
 #ifdef __cplusplus
 }

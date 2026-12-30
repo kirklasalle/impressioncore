@@ -196,6 +196,16 @@ type FnOrtRunFloat32 = unsafe extern "C" fn(
 ) -> c_int;
 type FnOrtGetLastError = unsafe extern "C" fn() -> *const c_char;
 
+type FnAudioOutOpen = unsafe extern "C" fn(i32) -> c_int;
+type FnAudioOutQueuePcm16 = unsafe extern "C" fn(*const i16, i32) -> c_int;
+type FnAudioOutFlushBargeIn = unsafe extern "C" fn();
+type FnAudioOutGetStatus = unsafe extern "C" fn(*mut i32, *mut i32, *mut f32) -> c_int;
+type FnAudioOutClose = unsafe extern "C" fn();
+
+type FnWasapiMicOpen = unsafe extern "C" fn(i32) -> c_int;
+type FnWasapiMicReadPcm16 = unsafe extern "C" fn(*mut i16, i32, *mut f32) -> c_int;
+type FnWasapiMicClose = unsafe extern "C" fn();
+
 pub struct MediaOrtBridge {
     module: *mut c_void,
     fn_uvc_count: FnUvcGetCameraCount,
@@ -211,6 +221,14 @@ pub struct MediaOrtBridge {
     fn_ort_destroy: FnOrtDestroySession,
     fn_ort_run: FnOrtRunFloat32,
     fn_ort_err: FnOrtGetLastError,
+    fn_audio_open: FnAudioOutOpen,
+    fn_audio_queue: FnAudioOutQueuePcm16,
+    fn_audio_flush: FnAudioOutFlushBargeIn,
+    fn_audio_status: FnAudioOutGetStatus,
+    fn_audio_close: FnAudioOutClose,
+    fn_mic_open: FnWasapiMicOpen,
+    fn_mic_read: FnWasapiMicReadPcm16,
+    fn_mic_close: FnWasapiMicClose,
 }
 
 unsafe impl Send for MediaOrtBridge {}
@@ -252,6 +270,14 @@ impl MediaOrtBridge {
                     fn_ort_destroy: Self::sym(module, b"OrtBridgeDestroySession\0")?,
                     fn_ort_run: Self::sym(module, b"OrtBridgeRunFloat32\0")?,
                     fn_ort_err: Self::sym(module, b"OrtBridgeGetLastError\0")?,
+                    fn_audio_open: Self::sym(module, b"AudioOutOpen\0")?,
+                    fn_audio_queue: Self::sym(module, b"AudioOutQueuePcm16\0")?,
+                    fn_audio_flush: Self::sym(module, b"AudioOutFlushBargeIn\0")?,
+                    fn_audio_status: Self::sym(module, b"AudioOutGetStatus\0")?,
+                    fn_audio_close: Self::sym(module, b"AudioOutClose\0")?,
+                    fn_mic_open: Self::sym(module, b"WasapiMicOpen\0")?,
+                    fn_mic_read: Self::sym(module, b"WasapiMicReadPcm16\0")?,
+                    fn_mic_close: Self::sym(module, b"WasapiMicClose\0")?,
                 })
             })();
             match loaded {
@@ -379,12 +405,96 @@ impl MediaOrtBridge {
             }
         }
     }
+
+    pub fn audio_out_open(&self, sample_rate_hz: i32) -> Result<(), i32> {
+        let rc = unsafe { (self.fn_audio_open)(sample_rate_hz) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(rc)
+        }
+    }
+
+    pub fn audio_out_queue_pcm16(&self, samples: &[i16]) -> Result<usize, i32> {
+        if samples.is_empty() {
+            return Ok(0);
+        }
+        let rc = unsafe {
+            (self.fn_audio_queue)(
+                samples.as_ptr(),
+                samples.len().min(i32::MAX as usize) as i32,
+            )
+        };
+        if rc >= 0 {
+            Ok(rc as usize)
+        } else {
+            Err(rc)
+        }
+    }
+
+    pub fn audio_out_flush_barge_in(&self) {
+        unsafe {
+            (self.fn_audio_flush)();
+        }
+    }
+
+    pub fn audio_out_status(&self) -> (bool, i32, f32) {
+        let mut playing = 0i32;
+        let mut queued_ms = 0i32;
+        let mut rms = 0.0f32;
+        unsafe {
+            let _ = (self.fn_audio_status)(&mut playing, &mut queued_ms, &mut rms);
+        }
+        (playing != 0, queued_ms, rms)
+    }
+
+    pub fn audio_out_close(&self) {
+        unsafe {
+            (self.fn_audio_close)();
+        }
+    }
+
+    pub fn wasapi_mic_open(&self, sample_rate_hz: i32) -> Result<(), i32> {
+        let rc = unsafe { (self.fn_mic_open)(sample_rate_hz) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(rc)
+        }
+    }
+
+    pub fn wasapi_mic_read_pcm16(&self, out_samples: &mut [i16]) -> Result<(usize, f32), i32> {
+        if out_samples.is_empty() {
+            return Ok((0, 0.0));
+        }
+        let mut rms = 0.0f32;
+        let rc = unsafe {
+            (self.fn_mic_read)(
+                out_samples.as_mut_ptr(),
+                out_samples.len().min(i32::MAX as usize) as i32,
+                &mut rms,
+            )
+        };
+        if rc >= 0 {
+            Ok((rc as usize, rms))
+        } else {
+            Err(rc)
+        }
+    }
+
+    pub fn wasapi_mic_close(&self) {
+        unsafe {
+            (self.fn_mic_close)();
+        }
+    }
 }
 
 impl Drop for MediaOrtBridge {
     fn drop(&mut self) {
         if !self.module.is_null() {
             unsafe {
+                (self.fn_mic_close)();
+                (self.fn_audio_close)();
                 if (self.fn_uvc_is_open)() != 0 {
                     (self.fn_uvc_close)();
                 }
@@ -809,6 +919,35 @@ impl UnifiedSensorBus {
 
     pub fn media_bridge(&self) -> Option<Arc<MediaOrtBridge>> {
         self.media_bridge.as_ref().map(Arc::clone)
+    }
+
+    /// Read 16 kHz mono PCM16 from Kinect v1 4-mic Hardware-AEC array when open, else WASAPI mic.
+    pub fn read_duplex_mic_pcm16(&self, out_pcm: &mut [i16]) -> (usize, f32, bool) {
+        if matches!(self.active, SensorSelection::KinectV1(_)) {
+            if let Some(kb) = &self.kinect_bridge {
+                if kb.is_open() {
+                    if let Ok((n, _beam, _doa, _conf)) = kb.read_audio_pcm16(out_pcm) {
+                        if n > 0 {
+                            let sum_sq: f32 = out_pcm[..n]
+                                .iter()
+                                .map(|&s| {
+                                    let v = (s as f32) / 32768.0;
+                                    v * v
+                                })
+                                .sum();
+                            let rms = (sum_sq / (n as f32)).sqrt();
+                            return (n, rms, true);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(mb) = &self.media_bridge {
+            if let Ok((n, rms)) = mb.wasapi_mic_read_pcm16(out_pcm) {
+                return (n, rms, false);
+            }
+        }
+        (0, 0.0, false)
     }
 
     pub fn active_selection(&self) -> &SensorSelection {

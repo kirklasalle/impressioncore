@@ -876,17 +876,20 @@ extern "C" KB_API int NativeSensorOpen(
     std::lock_guard<std::mutex> lock(g_SensorMutex);
     NativeSensorCloseLocked();
 
-    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    HRESULT hrCom = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool uninitCom = (hrCom == S_OK || hrCom == S_FALSE);
 
     INuiSensor* pSensor = nullptr;
     HRESULT hr = NuiCreateSensorByIndex(sensorIndex, &pSensor);
     if (FAILED(hr) || !pSensor) {
+        if (uninitCom) CoUninitialize();
         return static_cast<int>(FAILED(hr) ? hr : E_FAIL);
     }
 
     hr = pSensor->NuiStatus();
     if (hr != S_OK) {
         pSensor->Release();
+        if (uninitCom) CoUninitialize();
         return static_cast<int>(hr);
     }
 
@@ -906,6 +909,7 @@ extern "C" KB_API int NativeSensorOpen(
     }
     if (!initOk) {
         pSensor->Release();
+        if (uninitCom) CoUninitialize();
         return static_cast<int>(hr);
     }
 

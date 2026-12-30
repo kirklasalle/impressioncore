@@ -1,10 +1,31 @@
 # ImpressionCore Living Avatar & Official Virtual ID — Run & Test Guide
 
-Complete operational manual for launching, using, and verifying ImpressionCore's full-duplex Living Avatar (`3D Twin` & `Photoreal`), Xbox 360 Kinect v1 RGB-D + 4-mic array, zero-VRAM Piper neural TTS, and Official Virtual ID Vault on Windows.
+Complete operational manual for launching, using, and verifying ImpressionCore's full-duplex Living Avatar (`3D Twin` & `Photoreal`), Xbox 360 Kinect v1 RGB-D + 4-mic array, universal UVC RGB cameras, zero-VRAM Piper neural TTS, and Official Virtual ID Vault on Windows.
 
 ---
 
-## 1. One-Click All-in-One Launch (`launch_living_avatar.bat`)
+## 0. Recommended: Standalone Native 60 FPS Rust + C++20 Living Avatar (`launch_native_avatar.bat`)
+
+For maximum frame rate and minimal RAM/VRAM overhead on the GTX 1050 Ti workstation (zero browser/Node/FastAPI overhead in the real-time loop), run [launch_native_avatar.bat](../../launch_native_avatar.bat):
+
+```powershell
+cd d:\Projects\impressioncore
+.\launch_native_avatar.bat
+```
+*(Note: make sure there is no space before `.bat`.)*
+
+- **Sensors Stay OFF Until Explicit Consent:** Passive inventory lists your connected Xbox 360 Kinect v1 and any UVC RGB webcams in `STANDBY` at boot. Click **Start Selected Camera** or **Start Full-Duplex Mic** inside the Studio Dock when ready.
+- **Dual Avatar Modes:** Toggle live between **Mode A (`3D Twin` `.glb`/`.vrm` + procedural ARKit-52 + `TrueGaze` rig)** and **Mode B (`Official Virtual ID` 32x32 3D UV-textured likeness mesh)**.
+- **Dual Window Modes (`F11`):** Press **`F11`** (or click **Overlay (`F11`)**) anytime to switch seamlessly between the **Desktop Studio Window** and the **Borderless DWM Transparent Desktop Companion Overlay** (drag the floating pill or press `F11` to return to Studio).
+- **Zero-Disk Full-Duplex Voice + CUDA `Qwen3-1.7B`:** Click **Warm LLM (8081)** or type/speak directly — `piper.exe --output_raw` streams `22,050 Hz` PCM16 straight into Win32 WASAPI shared-mode speaker playback with `< 2 ms` hardware barge-in flush (`AudioOutFlushBargeIn`), RMS-locked viseme lip-sync, `SAFE_LLM_NEXUS_COMMANDS` sandbox, and `.mcp` JSON-RPC 2.0 tool execution.
+- **CLI Diagnostics:**
+  - `.\launch_native_avatar.bat --probe --headless-gpu-smoke` — Headless hardware, DLL, ONNX, Piper, and Vulkan offscreen render check.
+  - `.\launch_native_avatar.bat --window-smoke` — Automated Win32 `OleInitialize` + `wgpu` + `egui` Studio <-> `F11` DWM Transparent Overlay verification.
+  - `.\launch_native_avatar.bat --probe --mcp-call vrgc vrgc_verify_covenant` — Test confined `.mcp` JSON-RPC 2.0 stdio dispatch.
+
+---
+
+## 1. Web Stack All-in-One Launch (`launch_living_avatar.bat`)
 
 From Explorer or any terminal in the repository root, run [launch_living_avatar.bat](../../launch_living_avatar.bat):
 
