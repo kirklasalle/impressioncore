@@ -16,6 +16,68 @@ use impression_kinect_ffi::{
     CanonicalSensorFrame, KinectBridgeV3, SimulatedSensorProvider, UniversalSensorProvider,
 };
 
+pub mod virtual_id_vault;
+pub use virtual_id_vault::{
+    SharedVirtualIdVault, VaultIdentitySummary, VaultVerificationResult,
+};
+
+/// Canonical InsightFace / ArcFace 112x112 5-point facial template:
+/// `[left_eye, right_eye, nose_tip, left_mouth_corner, right_mouth_corner]`.
+pub const ARCFACE_REF_5PTS: [[f32; 2]; 5] = [
+    [38.2946, 51.6963],
+    [73.5318, 51.5014],
+    [56.0252, 71.7366],
+    [41.5493, 92.3655],
+    [70.7299, 92.2041],
+];
+
+/// Closed-form orientation-preserving 2D Umeyama similarity transform `[a, -b, tx, b, a, ty]`
+/// mapping 5 source facial landmarks onto `ARCFACE_REF_5PTS` (`112x112`).
+pub fn estimate_umeyama_similarity_2d(src_5pts: [[f32; 2]; 5]) -> Result<[f32; 6], String> {
+    let mut sx_mean = 0.0f64;
+    let mut sy_mean = 0.0f64;
+    let mut dx_mean = 0.0f64;
+    let mut dy_mean = 0.0f64;
+    for i in 0..5 {
+        let [sx, sy] = src_5pts[i];
+        if !sx.is_finite() || !sy.is_finite() {
+            return Err("Non-finite facial landmark coordinate".to_string());
+        }
+        sx_mean += sx as f64;
+        sy_mean += sy as f64;
+        dx_mean += ARCFACE_REF_5PTS[i][0] as f64;
+        dy_mean += ARCFACE_REF_5PTS[i][1] as f64;
+    }
+    sx_mean /= 5.0;
+    sy_mean /= 5.0;
+    dx_mean /= 5.0;
+    dy_mean /= 5.0;
+
+    let mut var_src = 0.0f64;
+    let mut num_a = 0.0f64;
+    let mut num_b = 0.0f64;
+    for i in 0..5 {
+        let px = src_5pts[i][0] as f64 - sx_mean;
+        let py = src_5pts[i][1] as f64 - sy_mean;
+        let qx = ARCFACE_REF_5PTS[i][0] as f64 - dx_mean;
+        let qy = ARCFACE_REF_5PTS[i][1] as f64 - dy_mean;
+        var_src += px * px + py * py;
+        num_a += px * qx + py * qy;
+        num_b += px * qy - py * qx;
+    }
+    if var_src <= 1e-8 {
+        return Err("Degenerate source landmarks (zero variance)".to_string());
+    }
+    let a = num_a / var_src;
+    let b = num_b / var_src;
+    if (a * a + b * b) <= 1e-12 {
+        return Err("Degenerate similarity scale".to_string());
+    }
+    let tx = dx_mean - (a * sx_mean - b * sy_mean);
+    let ty = dy_mean - (b * sx_mean + a * sy_mean);
+    Ok([a as f32, -b as f32, tx as f32, b as f32, a as f32, ty as f32])
+}
+
 /// Exact 264-byte C ABI match for `UvcRgbAnalysisV1` in `ic_media_ort_bridge.h`.
 #[repr(C)]
 #[derive(Clone, Debug)]
@@ -825,6 +887,18 @@ impl NativeBiometricEngine {
         height: u32,
         bbox: Option<[i32; 4]>,
     ) -> Result<[f32; 512], String> {
+        self.encode_face_bgra_512d_aligned(bgra, width, height, bbox, None)
+    }
+
+    /// Encode 512-D ArcFace embedding with optional 5-point Umeyama similarity alignment (`NOV-04`).
+    pub fn encode_face_bgra_512d_aligned(
+        &self,
+        bgra: &[u8],
+        width: u32,
+        height: u32,
+        bbox: Option<[i32; 4]>,
+        landmarks_5pt: Option<[[f32; 2]; 5]>,
+    ) -> Result<[f32; 512], String> {
         let session = self
             .face_session
             .as_ref()
@@ -833,70 +907,125 @@ impl NativeBiometricEngine {
             return Err("Invalid BGRA image dimensions".to_string());
         }
 
-        let (x0, y0, cw, ch) = if let Some([bx, by, bw, bh]) = bbox {
-            let x1 = bx.clamp(0, (width as i32) - 1);
-            let y1 = by.clamp(0, (height as i32) - 1);
-            let x2 = (bx + bw).clamp(x1 + 1, width as i32);
-            let y2 = (by + bh).clamp(y1 + 1, height as i32);
-            if (x2 - x1) >= 24 && (y2 - y1) >= 24 {
-                (x1 as u32, y1 as u32, (x2 - x1) as u32, (y2 - y1) as u32)
-            } else {
-                (0, 0, width, height)
-            }
-        } else {
-            (0, 0, width, height)
-        };
-
-        // True bilinear resize to [1, 3, 112, 112] RGB normalized ((v - 127.5) / 128.0)
         const DST: usize = 112;
         let mut nchw = vec![0.0f32; 3 * DST * DST];
-        let max_x = (x0 + cw - 1) as i32;
-        let max_y = (y0 + ch - 1) as i32;
-        let min_x = x0 as i32;
-        let min_y = y0 as i32;
         let stride_w = width as usize;
 
-        for dy in 0..DST {
-            let sy = ((y0 as f32) + ((dy as f32 + 0.5) / (DST as f32)) * (ch as f32) - 0.5)
-                .clamp(min_y as f32, max_y as f32);
-            let iy0 = (sy.floor() as i32).clamp(min_y, max_y) as usize;
-            let iy1 = ((iy0 as i32) + 1).clamp(min_y, max_y) as usize;
-            let fy = sy - (iy0 as f32);
+        if let Some(lmk) = landmarks_5pt {
+            let m = estimate_umeyama_similarity_2d(lmk)?;
+            let a = m[0];
+            let b = m[3];
+            let tx = m[2];
+            let ty = m[5];
+            let inv_det = 1.0 / (a * a + b * b);
+            let max_x = (width - 1) as i32;
+            let max_y = (height - 1) as i32;
 
-            for dx in 0..DST {
-                let sx = ((x0 as f32) + ((dx as f32 + 0.5) / (DST as f32)) * (cw as f32) - 0.5)
-                    .clamp(min_x as f32, max_x as f32);
-                let ix0 = (sx.floor() as i32).clamp(min_x, max_x) as usize;
-                let ix1 = ((ix0 as i32) + 1).clamp(min_x, max_x) as usize;
-                let fx = sx - (ix0 as f32);
+            for dy in 0..DST {
+                let uy = (dy as f32) - ty;
+                for dx in 0..DST {
+                    let ux = (dx as f32) - tx;
+                    let sx = ((a * ux + b * uy) * inv_det).clamp(0.0, max_x as f32);
+                    let sy = ((-b * ux + a * uy) * inv_det).clamp(0.0, max_y as f32);
 
-                let i00 = (iy0 * stride_w + ix0) * 4;
-                let i10 = (iy0 * stride_w + ix1) * 4;
-                let i01 = (iy1 * stride_w + ix0) * 4;
-                let i11 = (iy1 * stride_w + ix1) * 4;
+                    let ix0 = (sx.floor() as i32).clamp(0, max_x) as usize;
+                    let ix1 = ((ix0 as i32) + 1).clamp(0, max_x) as usize;
+                    let iy0 = (sy.floor() as i32).clamp(0, max_y) as usize;
+                    let iy1 = ((iy0 as i32) + 1).clamp(0, max_y) as usize;
+                    let fx = sx - (ix0 as f32);
+                    let fy = sy - (iy0 as f32);
 
-                let w00 = (1.0 - fx) * (1.0 - fy);
-                let w10 = fx * (1.0 - fy);
-                let w01 = (1.0 - fx) * fy;
-                let w11 = fx * fy;
+                    let i00 = (iy0 * stride_w + ix0) * 4;
+                    let i10 = (iy0 * stride_w + ix1) * 4;
+                    let i01 = (iy1 * stride_w + ix0) * 4;
+                    let i11 = (iy1 * stride_w + ix1) * 4;
 
-                let b = bgra[i00] as f32 * w00
-                    + bgra[i10] as f32 * w10
-                    + bgra[i01] as f32 * w01
-                    + bgra[i11] as f32 * w11;
-                let g = bgra[i00 + 1] as f32 * w00
-                    + bgra[i10 + 1] as f32 * w10
-                    + bgra[i01 + 1] as f32 * w01
-                    + bgra[i11 + 1] as f32 * w11;
-                let r = bgra[i00 + 2] as f32 * w00
-                    + bgra[i10 + 2] as f32 * w10
-                    + bgra[i01 + 2] as f32 * w01
-                    + bgra[i11 + 2] as f32 * w11;
+                    let w00 = (1.0 - fx) * (1.0 - fy);
+                    let w10 = fx * (1.0 - fy);
+                    let w01 = (1.0 - fx) * fy;
+                    let w11 = fx * fy;
 
-                let spatial = dy * DST + dx;
-                nchw[spatial] = (r - 127.5) / 128.0;
-                nchw[DST * DST + spatial] = (g - 127.5) / 128.0;
-                nchw[2 * DST * DST + spatial] = (b - 127.5) / 128.0;
+                    let bv = bgra[i00] as f32 * w00
+                        + bgra[i10] as f32 * w10
+                        + bgra[i01] as f32 * w01
+                        + bgra[i11] as f32 * w11;
+                    let gv = bgra[i00 + 1] as f32 * w00
+                        + bgra[i10 + 1] as f32 * w10
+                        + bgra[i01 + 1] as f32 * w01
+                        + bgra[i11 + 1] as f32 * w11;
+                    let rv = bgra[i00 + 2] as f32 * w00
+                        + bgra[i10 + 2] as f32 * w10
+                        + bgra[i01 + 2] as f32 * w01
+                        + bgra[i11 + 2] as f32 * w11;
+
+                    let spatial = dy * DST + dx;
+                    nchw[spatial] = (rv - 127.5) / 128.0;
+                    nchw[DST * DST + spatial] = (gv - 127.5) / 128.0;
+                    nchw[2 * DST * DST + spatial] = (bv - 127.5) / 128.0;
+                }
+            }
+        } else {
+            let (x0, y0, cw, ch) = if let Some([bx, by, bw, bh]) = bbox {
+                let x1 = bx.clamp(0, (width as i32) - 1);
+                let y1 = by.clamp(0, (height as i32) - 1);
+                let x2 = (bx + bw).clamp(x1 + 1, width as i32);
+                let y2 = (by + bh).clamp(y1 + 1, height as i32);
+                if (x2 - x1) >= 24 && (y2 - y1) >= 24 {
+                    (x1 as u32, y1 as u32, (x2 - x1) as u32, (y2 - y1) as u32)
+                } else {
+                    (0, 0, width, height)
+                }
+            } else {
+                (0, 0, width, height)
+            };
+
+            let max_x = (x0 + cw - 1) as i32;
+            let max_y = (y0 + ch - 1) as i32;
+            let min_x = x0 as i32;
+            let min_y = y0 as i32;
+
+            for dy in 0..DST {
+                let sy = ((y0 as f32) + ((dy as f32 + 0.5) / (DST as f32)) * (ch as f32) - 0.5)
+                    .clamp(min_y as f32, max_y as f32);
+                let iy0 = (sy.floor() as i32).clamp(min_y, max_y) as usize;
+                let iy1 = ((iy0 as i32) + 1).clamp(min_y, max_y) as usize;
+                let fy = sy - (iy0 as f32);
+
+                for dx in 0..DST {
+                    let sx = ((x0 as f32) + ((dx as f32 + 0.5) / (DST as f32)) * (cw as f32) - 0.5)
+                        .clamp(min_x as f32, max_x as f32);
+                    let ix0 = (sx.floor() as i32).clamp(min_x, max_x) as usize;
+                    let ix1 = ((ix0 as i32) + 1).clamp(min_x, max_x) as usize;
+                    let fx = sx - (ix0 as f32);
+
+                    let i00 = (iy0 * stride_w + ix0) * 4;
+                    let i10 = (iy0 * stride_w + ix1) * 4;
+                    let i01 = (iy1 * stride_w + ix0) * 4;
+                    let i11 = (iy1 * stride_w + ix1) * 4;
+
+                    let w00 = (1.0 - fx) * (1.0 - fy);
+                    let w10 = fx * (1.0 - fy);
+                    let w01 = (1.0 - fx) * fy;
+                    let w11 = fx * fy;
+
+                    let b = bgra[i00] as f32 * w00
+                        + bgra[i10] as f32 * w10
+                        + bgra[i01] as f32 * w01
+                        + bgra[i11] as f32 * w11;
+                    let g = bgra[i00 + 1] as f32 * w00
+                        + bgra[i10 + 1] as f32 * w10
+                        + bgra[i01 + 1] as f32 * w01
+                        + bgra[i11 + 1] as f32 * w11;
+                    let r = bgra[i00 + 2] as f32 * w00
+                        + bgra[i10 + 2] as f32 * w10
+                        + bgra[i01 + 2] as f32 * w01
+                        + bgra[i11 + 2] as f32 * w11;
+
+                    let spatial = dy * DST + dx;
+                    nchw[spatial] = (r - 127.5) / 128.0;
+                    nchw[DST * DST + spatial] = (g - 127.5) / 128.0;
+                    nchw[2 * DST * DST + spatial] = (b - 127.5) / 128.0;
+                }
             }
         }
 
@@ -1221,6 +1350,30 @@ mod tests {
         assert_ne!(sealed, secret);
         let plain = dpapi_unprotect(&sealed).expect("DPAPI unprotect");
         assert_eq!(plain, secret);
+    }
+
+    #[test]
+    fn umeyama_similarity_recovers_exact_2d_rotation_scale_and_translation() {
+        let theta = 22.5f32.to_radians();
+        let scale = 1.65f32;
+        let tx = 48.0f32;
+        let ty = 31.0f32;
+        let (s, c) = theta.sin_cos();
+        let mut src = [[0.0f32; 2]; 5];
+        for i in 0..5 {
+            let [rx, ry] = ARCFACE_REF_5PTS[i];
+            src[i] = [scale * (c * rx - s * ry) + tx, scale * (s * rx + c * ry) + ty];
+        }
+        let m = estimate_umeyama_similarity_2d(src).expect("umeyama solve");
+        for i in 0..5 {
+            let [px, py] = src[i];
+            let mx = m[0] * px + m[1] * py + m[2];
+            let my = m[3] * px + m[4] * py + m[5];
+            let err = ((mx - ARCFACE_REF_5PTS[i][0]).powi(2)
+                + (my - ARCFACE_REF_5PTS[i][1]).powi(2))
+            .sqrt();
+            assert!(err < 1e-4, "Umeyama landmark {i} error too large: {err}");
+        }
     }
 
     #[test]

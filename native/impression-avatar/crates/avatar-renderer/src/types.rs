@@ -115,6 +115,15 @@ impl Mat4 {
         ])
     }
 
+    pub fn from_uniform_scale(s: f32) -> Self {
+        Self([
+            s, 0.0, 0.0, 0.0, //
+            0.0, s, 0.0, 0.0, //
+            0.0, 0.0, s, 0.0, //
+            0.0, 0.0, 0.0, 1.0,
+        ])
+    }
+
     pub fn from_mat3_and_translation(m: [f32; 9], t: Vec3) -> Self {
         // `m` is row-major 3x3; store column-major
         Self([
@@ -339,6 +348,68 @@ impl PbrVertex {
             attributes: &Self::ATTRIBS,
         }
     }
+}
+
+/// Maximum number of 4x4 bone matrices bound in the WGSL skinning storage buffer.
+pub const MAX_SKIN_BONES: usize = 256;
+
+/// Static rest-pose skinned vertex uploaded once per CC0 character configuration.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct SkinnedPbrVertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+    pub tangent: [f32; 4],
+    pub color: [f32; 4],
+    pub joints: [u32; 4],
+    pub weights: [f32; 4],
+}
+
+impl SkinnedPbrVertex {
+    const ATTRIBS: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![
+        0 => Float32x3,
+        1 => Float32x3,
+        2 => Float32x2,
+        3 => Float32x4,
+        4 => Float32x4,
+        5 => Uint32x4,
+        6 => Float32x4,
+    ];
+
+    pub fn layout() -> wgpu::VertexBufferLayout<'static> {
+        wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<SkinnedPbrVertex>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &Self::ATTRIBS,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GpuSkinnedSubMesh {
+    pub name: String,
+    pub vertices: Vec<SkinnedPbrVertex>,
+    pub indices: Vec<u32>,
+    pub material: MaterialKind,
+    pub base_color_rgb: [u8; 3],
+    pub uses_hair_tint: bool,
+    pub roughness: f32,
+    pub metallic: f32,
+    pub alpha_mode: AlphaMode,
+    pub double_sided: bool,
+    pub is_scanned_asset: bool,
+    pub custom_albedo: Option<TextureAsset>,
+    pub custom_normal: Option<TextureAsset>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GpuSkinningFrame {
+    pub bone_matrices: Vec<[[f32; 4]; 4]>,
+    pub eye_centers: [Vec3; 2],
+    pub eye_radius: f32,
+    pub blink_m: f32,
+    pub mouth_open: f32,
 }
 
 #[derive(Debug, Clone)]

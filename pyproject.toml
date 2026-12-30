@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "impressioncore"
-version = "1.3.0.dev0"
+version = "1.3.0"
 description = "Brain-inspired multimodal AI framework optimized for consumer hardware"
 readme = "README.md"
 license = {text = "MIT"}

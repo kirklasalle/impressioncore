@@ -8,6 +8,13 @@ license.workspace = true
 [dependencies]
 impression-avatar-core = { path = "../avatar-core" }
 impression-kinect-ffi = { path = "../kinect-ffi" }
+aes-gcm = "0.10"
+base64 = "0.22"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde_json = "1.0"
+sha2 = "0.10"
 
 [lib]
 path = "src/lib.rs"

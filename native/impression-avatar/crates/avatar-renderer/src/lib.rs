@@ -28,8 +28,9 @@ pub use photoreal_persona::{
     discover_studio_personas, PersonaEntry, PhotorealFrameDrive, PhotorealPersonaRig,
 };
 pub use types::{
-    AlphaMode, CameraOrbit, Cc0CharacterConfig, Cc0EyeColor, Cc0HairStyle, Cc0SkinStyle, Mat4,
-    MaterialKind, PbrScene, PbrSubMesh, PbrVertex, TextureAsset, Vec3,
+    AlphaMode, CameraOrbit, Cc0CharacterConfig, Cc0EyeColor, Cc0HairStyle, Cc0SkinStyle,
+    GpuSkinnedSubMesh, GpuSkinningFrame, Mat4, MaterialKind, PbrScene, PbrSubMesh, PbrVertex,
+    SkinnedPbrVertex, TextureAsset, Vec3, MAX_SKIN_BONES,
 };
 
 pub fn save_rgba_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
@@ -84,8 +85,46 @@ struct SubMeshGpuSlot {
     double_sided: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Cc0GeometryKey {
+    skin_style: Cc0SkinStyle,
+    hair_style: Cc0HairStyle,
+    eye_color: Cc0EyeColor,
+    full_body: bool,
+}
+
+impl Cc0GeometryKey {
+    fn from_cfg(cfg: &Cc0CharacterConfig) -> Self {
+        Self {
+            skin_style: cfg.skin_style,
+            hair_style: cfg.hair_style,
+            eye_color: cfg.eye_color,
+            full_body: cfg.full_body,
+        }
+    }
+}
+
+struct GpuSkinnedSlot {
+    vb: wgpu::Buffer,
+    vb_bytes: u64,
+    ib: wgpu::Buffer,
+    ib_bytes: u64,
+    mat_buf: wgpu::Buffer,
+    mat_bg: wgpu::BindGroup,
+    index_count: u32,
+    material: MaterialKind,
+    base_color_rgb: [u8; 3],
+    uses_hair_tint: bool,
+    roughness: f32,
+    metallic: f32,
+    alpha_mode: AlphaMode,
+    double_sided: bool,
+    is_scanned_asset: bool,
+}
+
 enum ActiveDrawSource {
     SubMeshes(usize),
+    SkinnedCc0,
     PersonaQuad,
     None,
 }
@@ -96,7 +135,12 @@ pub struct DualAvatarWgpuRenderer {
     opaque_double_pipeline: wgpu::RenderPipeline,
     blend_single_pipeline: wgpu::RenderPipeline,
     blend_double_pipeline: wgpu::RenderPipeline,
+    skinned_opaque_single_pipeline: wgpu::RenderPipeline,
+    skinned_opaque_double_pipeline: wgpu::RenderPipeline,
+    skinned_blend_single_pipeline: wgpu::RenderPipeline,
+    skinned_blend_double_pipeline: wgpu::RenderPipeline,
     global_buf: wgpu::Buffer,
+    bone_buf: wgpu::Buffer,
     global_bg: wgpu::BindGroup,
     _hdri_tex: CachedGpuTexture,
     _brdf_tex: CachedGpuTexture,
@@ -107,6 +151,7 @@ pub struct DualAvatarWgpuRenderer {
     flat_normal: CachedGpuTexture,
     tex_cache: HashMap<u64, CachedGpuTexture>,
     submesh_slots: Vec<SubMeshGpuSlot>,
+    cc0_gpu_cache: Option<(Cc0GeometryKey, Vec<GpuSkinnedSlot>)>,
     persona_gpu_tex: Option<(u32, u32, wgpu::Texture, wgpu::TextureView)>,
     persona_tex_gen: u64,
     persona_quad_slot: Option<(u64, SubMeshGpuSlot)>,
@@ -368,6 +413,16 @@ impl DualAvatarWgpuRenderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -417,6 +472,12 @@ impl DualAvatarWgpuRenderer {
             label: Some("pbr_global_ubo"),
             contents: bytemuck::bytes_of(&GlobalUniforms::zeroed()),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let init_bones = vec![Mat4::IDENTITY.to_cols_2d(); MAX_SKIN_BONES];
+        let bone_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("pbr_skin_bones_ssbo"),
+            contents: bytemuck::cast_slice(&init_bones),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
 
         let hdri_tex = Self::upload_rgba_tex(
@@ -474,6 +535,10 @@ impl DualAvatarWgpuRenderer {
                     binding: 3,
                     resource: wgpu::BindingResource::TextureView(&brdf_tex.view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: bone_buf.as_entire_binding(),
+                },
             ],
         });
 
@@ -520,14 +585,18 @@ impl DualAvatarWgpuRenderer {
             push_constant_ranges: &[],
         });
 
-        let make_mesh_pipeline = |label: &str, cull: Option<wgpu::Face>, depth_write: bool| {
+        let make_mesh_pipeline = |label: &str,
+                                  vs_entry: &str,
+                                  v_layout: wgpu::VertexBufferLayout<'static>,
+                                  cull: Option<wgpu::Face>,
+                                  depth_write: bool| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&mesh_layout),
                 vertex: wgpu::VertexState {
                     module: &shader,
-                    entry_point: Some("vs_main"),
-                    buffers: &[PbrVertex::layout()],
+                    entry_point: Some(vs_entry),
+                    buffers: &[v_layout],
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
@@ -559,12 +628,62 @@ impl DualAvatarWgpuRenderer {
             })
         };
 
-        let opaque_single_pipeline =
-            make_mesh_pipeline("pbr_opaque_single", Some(wgpu::Face::Back), true);
-        let opaque_double_pipeline = make_mesh_pipeline("pbr_opaque_double", None, true);
-        let blend_single_pipeline =
-            make_mesh_pipeline("pbr_blend_single", Some(wgpu::Face::Back), false);
-        let blend_double_pipeline = make_mesh_pipeline("pbr_blend_double", None, false);
+        let opaque_single_pipeline = make_mesh_pipeline(
+            "pbr_opaque_single",
+            "vs_main",
+            PbrVertex::layout(),
+            Some(wgpu::Face::Back),
+            true,
+        );
+        let opaque_double_pipeline = make_mesh_pipeline(
+            "pbr_opaque_double",
+            "vs_main",
+            PbrVertex::layout(),
+            None,
+            true,
+        );
+        let blend_single_pipeline = make_mesh_pipeline(
+            "pbr_blend_single",
+            "vs_main",
+            PbrVertex::layout(),
+            Some(wgpu::Face::Back),
+            false,
+        );
+        let blend_double_pipeline = make_mesh_pipeline(
+            "pbr_blend_double",
+            "vs_main",
+            PbrVertex::layout(),
+            None,
+            false,
+        );
+        let skinned_opaque_single_pipeline = make_mesh_pipeline(
+            "pbr_skinned_opaque_single",
+            "vs_skinned",
+            SkinnedPbrVertex::layout(),
+            Some(wgpu::Face::Back),
+            true,
+        );
+        let skinned_opaque_double_pipeline = make_mesh_pipeline(
+            "pbr_skinned_opaque_double",
+            "vs_skinned",
+            SkinnedPbrVertex::layout(),
+            None,
+            true,
+        );
+        let skinned_blend_single_pipeline = make_mesh_pipeline(
+            "pbr_skinned_blend_single",
+            "vs_skinned",
+            SkinnedPbrVertex::layout(),
+            Some(wgpu::Face::Back),
+            false,
+        );
+        let skinned_blend_double_pipeline = make_mesh_pipeline(
+            "pbr_skinned_blend_double",
+            "vs_skinned",
+            SkinnedPbrVertex::layout(),
+            None,
+            false,
+        );
 
         let white_srgb =
             Self::upload_rgba_tex(device, queue, "white_1x1", 1, 1, true, &[255, 255, 255, 255]);
@@ -597,7 +716,12 @@ impl DualAvatarWgpuRenderer {
             opaque_double_pipeline,
             blend_single_pipeline,
             blend_double_pipeline,
+            skinned_opaque_single_pipeline,
+            skinned_opaque_double_pipeline,
+            skinned_blend_single_pipeline,
+            skinned_blend_double_pipeline,
             global_buf,
+            bone_buf,
             global_bg,
             _hdri_tex: hdri_tex,
             _brdf_tex: brdf_tex,
@@ -608,6 +732,7 @@ impl DualAvatarWgpuRenderer {
             flat_normal,
             tex_cache: HashMap::new(),
             submesh_slots: Vec::new(),
+            cc0_gpu_cache: None,
             persona_gpu_tex: None,
             persona_tex_gen: 0,
             persona_quad_slot: None,
@@ -786,136 +911,372 @@ impl DualAvatarWgpuRenderer {
 
         match avatar_mode {
             AvatarRenderMode::Twin3DVrm => {
-                let scene = if let Some(ref gltf) = self.custom_gltf {
-                    gltf.build_posed_scene(
-                        blendshapes,
-                        head_yaw_deg.to_radians(),
-                        (-head_pitch_deg).to_radians(),
-                        head_roll_deg.to_radians(),
-                    )
-                } else if let Some(ref cc0) = self.cc0_rig {
-                    cc0.build_posed_scene(
-                        &self.cc0_config,
-                        blendshapes,
-                        gaze,
-                        head_yaw_deg,
-                        head_pitch_deg,
-                        head_roll_deg,
-                        time_secs,
-                        speech_energy,
-                    )
-                } else {
-                    build_fallback_sculpted_bust(blendshapes, gaze)
-                };
+                // Fast Path (NOV-03): GPU WGSL 163-Bone LBS for CC0 Human (0 per-frame vertex rebuilds)
+                if self.custom_gltf.is_none() {
+                    if let Some(ref cc0) = self.cc0_rig {
+                        let geom_key = Cc0GeometryKey::from_cfg(&self.cc0_config);
+                        let need_rebuild = match &self.cc0_gpu_cache {
+                            Some((k, _)) => *k != geom_key,
+                            None => true,
+                        };
+                        if need_rebuild {
+                            let rest_meshes = cc0.build_rest_skinned_meshes(&self.cc0_config);
+                            let mut gpu_slots = Vec::with_capacity(rest_meshes.len());
+                            for sm in rest_meshes {
+                                if sm.indices.is_empty() || sm.vertices.is_empty() {
+                                    continue;
+                                }
+                                let vb_bytes = std::mem::size_of_val(sm.vertices.as_slice()) as u64;
+                                let ib_bytes = std::mem::size_of_val(sm.indices.as_slice()) as u64;
+                                let vb =
+                                    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                        label: Some("pbr_cc0_skinned_vb"),
+                                        contents: bytemuck::cast_slice(&sm.vertices),
+                                        usage: wgpu::BufferUsages::VERTEX,
+                                    });
+                                let ib =
+                                    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                        label: Some("pbr_cc0_skinned_ib"),
+                                        contents: bytemuck::cast_slice(&sm.indices),
+                                        usage: wgpu::BufferUsages::INDEX,
+                                    });
+                                let mat_buf =
+                                    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                        label: Some("pbr_cc0_skinned_mat_ubo"),
+                                        contents: bytemuck::bytes_of(&MaterialUniforms::zeroed()),
+                                        usage: wgpu::BufferUsages::UNIFORM
+                                            | wgpu::BufferUsages::COPY_DST,
+                                    });
+                                Self::populate_cached_tex(
+                                    &mut self.tex_cache,
+                                    device,
+                                    queue,
+                                    &sm.custom_albedo,
+                                );
+                                Self::populate_cached_tex(
+                                    &mut self.tex_cache,
+                                    device,
+                                    queue,
+                                    &sm.custom_normal,
+                                );
+                                let albedo_view = sm
+                                    .custom_albedo
+                                    .as_ref()
+                                    .and_then(|t| self.tex_cache.get(&t.id))
+                                    .map(|c| &c.view)
+                                    .unwrap_or(&self.white_srgb.view);
+                                let normal_view = sm
+                                    .custom_normal
+                                    .as_ref()
+                                    .and_then(|t| self.tex_cache.get(&t.id))
+                                    .map(|c| &c.view)
+                                    .unwrap_or(&self.flat_normal.view);
+                                let mat_bg =
+                                    device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                        label: Some("pbr_cc0_skinned_mat_bg"),
+                                        layout: &self.mat_bgl,
+                                        entries: &[
+                                            wgpu::BindGroupEntry {
+                                                binding: 0,
+                                                resource: mat_buf.as_entire_binding(),
+                                            },
+                                            wgpu::BindGroupEntry {
+                                                binding: 1,
+                                                resource: wgpu::BindingResource::TextureView(
+                                                    albedo_view,
+                                                ),
+                                            },
+                                            wgpu::BindGroupEntry {
+                                                binding: 2,
+                                                resource: wgpu::BindingResource::TextureView(
+                                                    normal_view,
+                                                ),
+                                            },
+                                            wgpu::BindGroupEntry {
+                                                binding: 3,
+                                                resource: wgpu::BindingResource::Sampler(
+                                                    &self.mat_sampler,
+                                                ),
+                                            },
+                                        ],
+                                    });
+                                gpu_slots.push(GpuSkinnedSlot {
+                                    vb,
+                                    vb_bytes,
+                                    ib,
+                                    ib_bytes,
+                                    mat_buf,
+                                    mat_bg,
+                                    index_count: sm.indices.len() as u32,
+                                    material: sm.material,
+                                    base_color_rgb: sm.base_color_rgb,
+                                    uses_hair_tint: sm.uses_hair_tint,
+                                    roughness: sm.roughness,
+                                    metallic: sm.metallic,
+                                    alpha_mode: sm.alpha_mode,
+                                    double_sided: sm.double_sided,
+                                    is_scanned_asset: sm.is_scanned_asset,
+                                });
+                            }
+                            self.cc0_gpu_cache = Some((geom_key, gpu_slots));
+                        }
 
-                eye_l = scene.eye_centers[0];
-                eye_r = scene.eye_centers[1];
-                eye_rad = scene.eye_radius;
+                        let skin_frame = cc0.build_gpu_skinning_frame(
+                            &self.cc0_config,
+                            blendshapes,
+                            gaze,
+                            head_yaw_deg,
+                            head_pitch_deg,
+                            head_roll_deg,
+                            time_secs,
+                            speech_energy,
+                        );
+                        eye_l = skin_frame.eye_centers[0];
+                        eye_r = skin_frame.eye_centers[1];
+                        eye_rad = skin_frame.eye_radius;
 
-                let mut active_slot_idx = 0usize;
-                for sm in &scene.submeshes {
-                    if sm.indices.is_empty() || sm.positions.is_empty() {
-                        continue;
+                        if !skin_frame.bone_matrices.is_empty() {
+                            queue.write_buffer(
+                                &self.bone_buf,
+                                0,
+                                bytemuck::cast_slice(&skin_frame.bone_matrices),
+                            );
+                        }
+
+                        if let Some((_, ref slots)) = self.cc0_gpu_cache {
+                            for slot in slots {
+                                let rgb = if slot.uses_hair_tint {
+                                    self.cc0_config.hair_rgb
+                                } else {
+                                    slot.base_color_rgb
+                                };
+                                let fourth_w = match slot.material {
+                                    MaterialKind::Skin => self.cc0_config.blush,
+                                    MaterialKind::EyeInner => skin_frame.blink_m,
+                                    MaterialKind::Teeth | MaterialKind::GumsTongue => {
+                                        skin_frame.mouth_open
+                                    }
+                                    _ => 1.0,
+                                };
+                                let scanned_or_cutout = match slot.material {
+                                    MaterialKind::Skin | MaterialKind::EyeInner => {
+                                        if slot.is_scanned_asset {
+                                            1.0
+                                        } else {
+                                            0.0
+                                        }
+                                    }
+                                    _ => {
+                                        if slot.alpha_mode == AlphaMode::AlphaCutout {
+                                            1.0
+                                        } else {
+                                            0.0
+                                        }
+                                    }
+                                };
+                                let mat_ubo = MaterialUniforms {
+                                    base_color: [
+                                        types::srgb_u8_to_linear(rgb[0]),
+                                        types::srgb_u8_to_linear(rgb[1]),
+                                        types::srgb_u8_to_linear(rgb[2]),
+                                        fourth_w,
+                                    ],
+                                    params: [
+                                        slot.roughness,
+                                        slot.metallic,
+                                        (slot.material as u32) as f32,
+                                        scanned_or_cutout,
+                                    ],
+                                };
+                                queue.write_buffer(
+                                    &slot.mat_buf,
+                                    0,
+                                    bytemuck::bytes_of(&mat_ubo),
+                                );
+                            }
+                        }
+                        draw_source = ActiveDrawSource::SkinnedCc0;
                     }
-                    let (verts, idxs) = sm.pack_vertices_and_indices();
-                    let vb_bytes = std::mem::size_of_val(verts.as_slice()) as u64;
-                    let ib_bytes = std::mem::size_of_val(idxs.as_slice()) as u64;
+                }
 
-                    let fourth_w = if sm.material == MaterialKind::Skin {
-                        self.cc0_config.blush
+                // Dual-Path CPU Fallback: Custom `.glb` Morph Targets or Fallback Sculpted Bust
+                if matches!(draw_source, ActiveDrawSource::None) {
+                    let scene = if let Some(ref gltf) = self.custom_gltf {
+                        gltf.build_posed_scene(
+                            blendshapes,
+                            head_yaw_deg.to_radians(),
+                            (-head_pitch_deg).to_radians(),
+                            head_roll_deg.to_radians(),
+                        )
                     } else {
-                        1.0
+                        build_fallback_sculpted_bust(blendshapes, gaze)
                     };
-                    let scanned_or_cutout = match sm.material {
-                        MaterialKind::Skin | MaterialKind::EyeInner => {
-                            if sm.is_scanned_asset {
-                                1.0
-                            } else {
-                                0.0
-                            }
+
+                    eye_l = scene.eye_centers[0];
+                    eye_r = scene.eye_centers[1];
+                    eye_rad = scene.eye_radius;
+
+                    let mut active_slot_idx = 0usize;
+                    for sm in &scene.submeshes {
+                        if sm.indices.is_empty() || sm.positions.is_empty() {
+                            continue;
                         }
-                        _ => {
-                            if sm.alpha_mode == AlphaMode::AlphaCutout {
-                                1.0
-                            } else {
-                                0.0
+                        let (verts, idxs) = sm.pack_vertices_and_indices();
+                        let vb_bytes = std::mem::size_of_val(verts.as_slice()) as u64;
+                        let ib_bytes = std::mem::size_of_val(idxs.as_slice()) as u64;
+
+                        let fourth_w = match sm.material {
+                            MaterialKind::Skin => self.cc0_config.blush,
+                            MaterialKind::EyeInner => 0.0,
+                            _ => 1.0,
+                        };
+                        let scanned_or_cutout = match sm.material {
+                            MaterialKind::Skin | MaterialKind::EyeInner => {
+                                if sm.is_scanned_asset {
+                                    1.0
+                                } else {
+                                    0.0
+                                }
                             }
-                        }
-                    };
+                            _ => {
+                                if sm.alpha_mode == AlphaMode::AlphaCutout {
+                                    1.0
+                                } else {
+                                    0.0
+                                }
+                            }
+                        };
 
-                    let mat_ubo = MaterialUniforms {
-                        base_color: [
-                            types::srgb_u8_to_linear(sm.base_color_rgb[0]),
-                            types::srgb_u8_to_linear(sm.base_color_rgb[1]),
-                            types::srgb_u8_to_linear(sm.base_color_rgb[2]),
-                            fourth_w,
-                        ],
-                        params: [
-                            sm.roughness,
-                            sm.metallic,
-                            (sm.material as u32) as f32,
-                            scanned_or_cutout,
-                        ],
-                    };
+                        let mat_ubo = MaterialUniforms {
+                            base_color: [
+                                types::srgb_u8_to_linear(sm.base_color_rgb[0]),
+                                types::srgb_u8_to_linear(sm.base_color_rgb[1]),
+                                types::srgb_u8_to_linear(sm.base_color_rgb[2]),
+                                fourth_w,
+                            ],
+                            params: [
+                                sm.roughness,
+                                sm.metallic,
+                                (sm.material as u32) as f32,
+                                scanned_or_cutout,
+                            ],
+                        };
 
-                    Self::populate_cached_tex(
-                        &mut self.tex_cache,
-                        device,
-                        queue,
-                        &sm.custom_albedo,
-                    );
-                    Self::populate_cached_tex(
-                        &mut self.tex_cache,
-                        device,
-                        queue,
-                        &sm.custom_normal,
-                    );
-                    let albedo_id = sm.custom_albedo.as_ref().map(|t| t.id);
-                    let normal_id = sm.custom_normal.as_ref().map(|t| t.id);
-                    let albedo_view = albedo_id
-                        .and_then(|id| self.tex_cache.get(&id))
-                        .map(|c| &c.view)
-                        .unwrap_or(&self.white_srgb.view);
-                    let normal_view = normal_id
-                        .and_then(|id| self.tex_cache.get(&id))
-                        .map(|c| &c.view)
-                        .unwrap_or(&self.flat_normal.view);
+                        Self::populate_cached_tex(
+                            &mut self.tex_cache,
+                            device,
+                            queue,
+                            &sm.custom_albedo,
+                        );
+                        Self::populate_cached_tex(
+                            &mut self.tex_cache,
+                            device,
+                            queue,
+                            &sm.custom_normal,
+                        );
+                        let albedo_id = sm.custom_albedo.as_ref().map(|t| t.id);
+                        let normal_id = sm.custom_normal.as_ref().map(|t| t.id);
+                        let albedo_view = albedo_id
+                            .and_then(|id| self.tex_cache.get(&id))
+                            .map(|c| &c.view)
+                            .unwrap_or(&self.white_srgb.view);
+                        let normal_view = normal_id
+                            .and_then(|id| self.tex_cache.get(&id))
+                            .map(|c| &c.view)
+                            .unwrap_or(&self.flat_normal.view);
 
-                    if active_slot_idx < self.submesh_slots.len() {
-                        let slot = &mut self.submesh_slots[active_slot_idx];
-                        if vb_bytes > slot.vb_cap_bytes {
-                            slot.vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        if active_slot_idx < self.submesh_slots.len() {
+                            let slot = &mut self.submesh_slots[active_slot_idx];
+                            if vb_bytes > slot.vb_cap_bytes {
+                                slot.vb =
+                                    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                        label: Some("pbr_sm_vb"),
+                                        contents: bytemuck::cast_slice(&verts),
+                                        usage: wgpu::BufferUsages::VERTEX
+                                            | wgpu::BufferUsages::COPY_DST,
+                                    });
+                                slot.vb_cap_bytes = vb_bytes;
+                            } else {
+                                queue.write_buffer(&slot.vb, 0, bytemuck::cast_slice(&verts));
+                            }
+                            slot.vb_used_bytes = vb_bytes;
+
+                            if ib_bytes > slot.ib_cap_bytes {
+                                slot.ib =
+                                    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                        label: Some("pbr_sm_ib"),
+                                        contents: bytemuck::cast_slice(&idxs),
+                                        usage: wgpu::BufferUsages::INDEX
+                                            | wgpu::BufferUsages::COPY_DST,
+                                    });
+                                slot.ib_cap_bytes = ib_bytes;
+                            } else {
+                                queue.write_buffer(&slot.ib, 0, bytemuck::cast_slice(&idxs));
+                            }
+                            slot.ib_used_bytes = ib_bytes;
+
+                            queue.write_buffer(&slot.mat_buf, 0, bytemuck::bytes_of(&mat_ubo));
+                            if slot.albedo_tex_id != albedo_id || slot.normal_tex_id != normal_id {
+                                slot.mat_bg =
+                                    device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                        label: Some("pbr_mat_bg"),
+                                        layout: &self.mat_bgl,
+                                        entries: &[
+                                            wgpu::BindGroupEntry {
+                                                binding: 0,
+                                                resource: slot.mat_buf.as_entire_binding(),
+                                            },
+                                            wgpu::BindGroupEntry {
+                                                binding: 1,
+                                                resource: wgpu::BindingResource::TextureView(
+                                                    albedo_view,
+                                                ),
+                                            },
+                                            wgpu::BindGroupEntry {
+                                                binding: 2,
+                                                resource: wgpu::BindingResource::TextureView(
+                                                    normal_view,
+                                                ),
+                                            },
+                                            wgpu::BindGroupEntry {
+                                                binding: 3,
+                                                resource: wgpu::BindingResource::Sampler(
+                                                    &self.mat_sampler,
+                                                ),
+                                            },
+                                        ],
+                                    });
+                                slot.albedo_tex_id = albedo_id;
+                                slot.normal_tex_id = normal_id;
+                            }
+                            slot.index_count = idxs.len() as u32;
+                            slot.alpha_mode = sm.alpha_mode;
+                            slot.double_sided = sm.double_sided;
+                        } else {
+                            let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                                 label: Some("pbr_sm_vb"),
                                 contents: bytemuck::cast_slice(&verts),
                                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                             });
-                            slot.vb_cap_bytes = vb_bytes;
-                        } else {
-                            queue.write_buffer(&slot.vb, 0, bytemuck::cast_slice(&verts));
-                        }
-                        slot.vb_used_bytes = vb_bytes;
-
-                        if ib_bytes > slot.ib_cap_bytes {
-                            slot.ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                                 label: Some("pbr_sm_ib"),
                                 contents: bytemuck::cast_slice(&idxs),
                                 usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
                             });
-                            slot.ib_cap_bytes = ib_bytes;
-                        } else {
-                            queue.write_buffer(&slot.ib, 0, bytemuck::cast_slice(&idxs));
-                        }
-                        slot.ib_used_bytes = ib_bytes;
-
-                        queue.write_buffer(&slot.mat_buf, 0, bytemuck::bytes_of(&mat_ubo));
-                        if slot.albedo_tex_id != albedo_id || slot.normal_tex_id != normal_id {
-                            slot.mat_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            let mat_buf =
+                                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                    label: Some("pbr_mat_ubo"),
+                                    contents: bytemuck::bytes_of(&mat_ubo),
+                                    usage: wgpu::BufferUsages::UNIFORM
+                                        | wgpu::BufferUsages::COPY_DST,
+                                });
+                            let mat_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                                 label: Some("pbr_mat_bg"),
                                 layout: &self.mat_bgl,
                                 entries: &[
                                     wgpu::BindGroupEntry {
                                         binding: 0,
-                                        resource: slot.mat_buf.as_entire_binding(),
+                                        resource: mat_buf.as_entire_binding(),
                                     },
                                     wgpu::BindGroupEntry {
                                         binding: 1,
@@ -931,69 +1292,26 @@ impl DualAvatarWgpuRenderer {
                                     },
                                 ],
                             });
-                            slot.albedo_tex_id = albedo_id;
-                            slot.normal_tex_id = normal_id;
+                            self.submesh_slots.push(SubMeshGpuSlot {
+                                vb,
+                                vb_cap_bytes: vb_bytes,
+                                vb_used_bytes: vb_bytes,
+                                ib,
+                                ib_cap_bytes: ib_bytes,
+                                ib_used_bytes: ib_bytes,
+                                mat_buf,
+                                mat_bg,
+                                albedo_tex_id: albedo_id,
+                                normal_tex_id: normal_id,
+                                index_count: idxs.len() as u32,
+                                alpha_mode: sm.alpha_mode,
+                                double_sided: sm.double_sided,
+                            });
                         }
-                        slot.index_count = idxs.len() as u32;
-                        slot.alpha_mode = sm.alpha_mode;
-                        slot.double_sided = sm.double_sided;
-                    } else {
-                        let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                            label: Some("pbr_sm_vb"),
-                            contents: bytemuck::cast_slice(&verts),
-                            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                        });
-                        let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                            label: Some("pbr_sm_ib"),
-                            contents: bytemuck::cast_slice(&idxs),
-                            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-                        });
-                        let mat_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                            label: Some("pbr_mat_ubo"),
-                            contents: bytemuck::bytes_of(&mat_ubo),
-                            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                        });
-                        let mat_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                            label: Some("pbr_mat_bg"),
-                            layout: &self.mat_bgl,
-                            entries: &[
-                                wgpu::BindGroupEntry {
-                                    binding: 0,
-                                    resource: mat_buf.as_entire_binding(),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 1,
-                                    resource: wgpu::BindingResource::TextureView(albedo_view),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 2,
-                                    resource: wgpu::BindingResource::TextureView(normal_view),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 3,
-                                    resource: wgpu::BindingResource::Sampler(&self.mat_sampler),
-                                },
-                            ],
-                        });
-                        self.submesh_slots.push(SubMeshGpuSlot {
-                            vb,
-                            vb_cap_bytes: vb_bytes,
-                            vb_used_bytes: vb_bytes,
-                            ib,
-                            ib_cap_bytes: ib_bytes,
-                            ib_used_bytes: ib_bytes,
-                            mat_buf,
-                            mat_bg,
-                            albedo_tex_id: albedo_id,
-                            normal_tex_id: normal_id,
-                            index_count: idxs.len() as u32,
-                            alpha_mode: sm.alpha_mode,
-                            double_sided: sm.double_sided,
-                        });
+                        active_slot_idx += 1;
                     }
-                    active_slot_idx += 1;
+                    draw_source = ActiveDrawSource::SubMeshes(active_slot_idx);
                 }
-                draw_source = ActiveDrawSource::SubMeshes(active_slot_idx);
             }
             AvatarRenderMode::PhotorealUvLikeness => {
                 let drive = PhotorealFrameDrive::from_live_rig(
@@ -1230,48 +1548,95 @@ impl DualAvatarWgpuRenderer {
             rpass.draw(0..3, 0..1);
         }
 
-        let draw_slots: &[SubMeshGpuSlot] = match draw_source {
-            ActiveDrawSource::SubMeshes(count) => &self.submesh_slots[..count],
-            ActiveDrawSource::PersonaQuad => self
-                .persona_quad_slot
-                .as_ref()
-                .map(|(_, s)| std::slice::from_ref(s))
-                .unwrap_or(&[]),
-            ActiveDrawSource::None => &[],
-        };
+        match draw_source {
+            ActiveDrawSource::SkinnedCc0 => {
+                if let Some((_, ref skinned_slots)) = self.cc0_gpu_cache {
+                    // Pass 1: Opaque & Alpha-Cutout GPU-skinned submeshes
+                    for dc in skinned_slots {
+                        if dc.alpha_mode == AlphaMode::AlphaBlend {
+                            continue;
+                        }
+                        if dc.double_sided {
+                            rpass.set_pipeline(&self.skinned_opaque_double_pipeline);
+                        } else {
+                            rpass.set_pipeline(&self.skinned_opaque_single_pipeline);
+                        }
+                        rpass.set_bind_group(0, &self.global_bg, &[]);
+                        rpass.set_bind_group(1, &dc.mat_bg, &[]);
+                        rpass.set_vertex_buffer(0, dc.vb.slice(..dc.vb_bytes));
+                        rpass.set_index_buffer(dc.ib.slice(..dc.ib_bytes), wgpu::IndexFormat::Uint32);
+                        rpass.draw_indexed(0..dc.index_count, 0, 0..1);
+                    }
+                    // Pass 2: Transparent GPU-skinned submeshes (Wet EyeCornea Catchlights)
+                    for dc in skinned_slots {
+                        if dc.alpha_mode != AlphaMode::AlphaBlend {
+                            continue;
+                        }
+                        if dc.double_sided {
+                            rpass.set_pipeline(&self.skinned_blend_double_pipeline);
+                        } else {
+                            rpass.set_pipeline(&self.skinned_blend_single_pipeline);
+                        }
+                        rpass.set_bind_group(0, &self.global_bg, &[]);
+                        rpass.set_bind_group(1, &dc.mat_bg, &[]);
+                        rpass.set_vertex_buffer(0, dc.vb.slice(..dc.vb_bytes));
+                        rpass.set_index_buffer(dc.ib.slice(..dc.ib_bytes), wgpu::IndexFormat::Uint32);
+                        rpass.draw_indexed(0..dc.index_count, 0, 0..1);
+                    }
+                }
+            }
+            ActiveDrawSource::SubMeshes(_) | ActiveDrawSource::PersonaQuad => {
+                let draw_slots: &[SubMeshGpuSlot] = match draw_source {
+                    ActiveDrawSource::SubMeshes(count) => &self.submesh_slots[..count],
+                    ActiveDrawSource::PersonaQuad => self
+                        .persona_quad_slot
+                        .as_ref()
+                        .map(|(_, s)| std::slice::from_ref(s))
+                        .unwrap_or(&[]),
+                    _ => &[],
+                };
 
-        // Pass 1: Opaque & Alpha-Cutout submeshes (Skin, EyeInner, Teeth, Tongue, Hair, Brows, Lashes, Shirt)
-        for dc in draw_slots {
-            if dc.alpha_mode == AlphaMode::AlphaBlend {
-                continue;
-            }
-            if dc.double_sided {
-                rpass.set_pipeline(&self.opaque_double_pipeline);
-            } else {
-                rpass.set_pipeline(&self.opaque_single_pipeline);
-            }
-            rpass.set_bind_group(0, &self.global_bg, &[]);
-            rpass.set_bind_group(1, &dc.mat_bg, &[]);
-            rpass.set_vertex_buffer(0, dc.vb.slice(..dc.vb_used_bytes));
-            rpass.set_index_buffer(dc.ib.slice(..dc.ib_used_bytes), wgpu::IndexFormat::Uint32);
-            rpass.draw_indexed(0..dc.index_count, 0, 0..1);
-        }
+                // Pass 1: Opaque & Alpha-Cutout submeshes
+                for dc in draw_slots {
+                    if dc.alpha_mode == AlphaMode::AlphaBlend {
+                        continue;
+                    }
+                    if dc.double_sided {
+                        rpass.set_pipeline(&self.opaque_double_pipeline);
+                    } else {
+                        rpass.set_pipeline(&self.opaque_single_pipeline);
+                    }
+                    rpass.set_bind_group(0, &self.global_bg, &[]);
+                    rpass.set_bind_group(1, &dc.mat_bg, &[]);
+                    rpass.set_vertex_buffer(0, dc.vb.slice(..dc.vb_used_bytes));
+                    rpass.set_index_buffer(
+                        dc.ib.slice(..dc.ib_used_bytes),
+                        wgpu::IndexFormat::Uint32,
+                    );
+                    rpass.draw_indexed(0..dc.index_count, 0, 0..1);
+                }
 
-        // Pass 2: Transparent submeshes (Wet EyeCornea Catchlights & Photoreal Card)
-        for dc in draw_slots {
-            if dc.alpha_mode != AlphaMode::AlphaBlend {
-                continue;
+                // Pass 2: Transparent submeshes (Wet EyeCornea Catchlights & Photoreal Card)
+                for dc in draw_slots {
+                    if dc.alpha_mode != AlphaMode::AlphaBlend {
+                        continue;
+                    }
+                    if dc.double_sided {
+                        rpass.set_pipeline(&self.blend_double_pipeline);
+                    } else {
+                        rpass.set_pipeline(&self.blend_single_pipeline);
+                    }
+                    rpass.set_bind_group(0, &self.global_bg, &[]);
+                    rpass.set_bind_group(1, &dc.mat_bg, &[]);
+                    rpass.set_vertex_buffer(0, dc.vb.slice(..dc.vb_used_bytes));
+                    rpass.set_index_buffer(
+                        dc.ib.slice(..dc.ib_used_bytes),
+                        wgpu::IndexFormat::Uint32,
+                    );
+                    rpass.draw_indexed(0..dc.index_count, 0, 0..1);
+                }
             }
-            if dc.double_sided {
-                rpass.set_pipeline(&self.blend_double_pipeline);
-            } else {
-                rpass.set_pipeline(&self.blend_single_pipeline);
-            }
-            rpass.set_bind_group(0, &self.global_bg, &[]);
-            rpass.set_bind_group(1, &dc.mat_bg, &[]);
-            rpass.set_vertex_buffer(0, dc.vb.slice(..dc.vb_used_bytes));
-            rpass.set_index_buffer(dc.ib.slice(..dc.ib_used_bytes), wgpu::IndexFormat::Uint32);
-            rpass.draw_indexed(0..dc.index_count, 0, 0..1);
+            ActiveDrawSource::None => {}
         }
     }
 }
@@ -1305,6 +1670,61 @@ mod tests {
                 0.5,
             );
             assert!(scene.submeshes.len() >= 6);
+
+            // NOV-03 Parity Proof: GPU-skinned bone-matrix vertex transform matches CPU `build_posed_scene()`
+            let rest_meshes = rig.build_rest_skinned_meshes(&Cc0CharacterConfig::default());
+            let gpu_frame = rig.build_gpu_skinning_frame(
+                &Cc0CharacterConfig::default(),
+                &bs,
+                &gaze,
+                3.0,
+                -1.5,
+                0.0,
+                1.0,
+                0.5,
+            );
+            assert_eq!(rest_meshes.len(), scene.submeshes.len());
+            assert_eq!(gpu_frame.bone_matrices.len(), rig.skeleton.bones.len());
+            let body_cpu = &scene.submeshes[0];
+            let body_gpu = &rest_meshes[0];
+            assert_eq!(body_cpu.positions.len(), body_gpu.vertices.len());
+            let mut max_err = 0.0f32;
+            for (v_idx, v) in body_gpu.vertices.iter().enumerate().step_by(17) {
+                let mut sx = 0.0f32;
+                let mut sy = 0.0f32;
+                let mut sz = 0.0f32;
+                for k in 0..4 {
+                    let w = v.weights[k];
+                    if w > 0.0 {
+                        let m = gpu_frame.bone_matrices[v.joints[k] as usize];
+                        let px = m[0][0] * v.position[0]
+                            + m[1][0] * v.position[1]
+                            + m[2][0] * v.position[2]
+                            + m[3][0];
+                        let py = m[0][1] * v.position[0]
+                            + m[1][1] * v.position[1]
+                            + m[2][1] * v.position[2]
+                            + m[3][1];
+                        let pz = m[0][2] * v.position[0]
+                            + m[1][2] * v.position[1]
+                            + m[2][2] * v.position[2]
+                            + m[3][2];
+                        sx += px * w;
+                        sy += py * w;
+                        sz += pz * w;
+                    }
+                }
+                let cpu_p = body_cpu.positions[v_idx];
+                let err = ((sx - cpu_p.x).powi(2)
+                    + (sy - cpu_p.y).powi(2)
+                    + (sz - cpu_p.z).powi(2))
+                .sqrt();
+                max_err = max_err.max(err);
+            }
+            assert!(
+                max_err < 1e-4,
+                "GPU WGSL skinning diverged from CPU LBS by {max_err}"
+            );
         }
 
         let mut persona = PhotorealPersonaRig::from_synthetic_studio(160, 160);

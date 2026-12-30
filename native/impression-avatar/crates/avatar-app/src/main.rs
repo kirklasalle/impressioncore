@@ -1,4 +1,4 @@
-//! ImpressionCore Standalone Native Living Avatar & Official Virtual ID Engine (v1.2.1)
+//! ImpressionCore Standalone Native Living Avatar & Official Virtual ID Engine (v1.3.0)
 //! - Cinema PBR `wgpu` Dual-Avatar Renderer powered by OpenAvatarStudio's 163-Bone + 60-FACS
 //!   CC0 MakeHuman Skeletal Human PBR+SSS (Mode A), Multi-Primitive Textured 52-ARKit `.glb`,
 //!   and 60+ FPS Multi-Expression Photoreal Personas + Live Kinect/UVC Official Virtual ID (Mode B)
@@ -29,8 +29,8 @@ use impression_duplex_engine::{
 };
 use impression_kinect_ffi::{CanonicalSensorFrame, KinectBridgeV3, Win32KillOnCloseJob};
 use impression_media_onnx::{
-    cosine_similarity, dpapi_protect, dpapi_unprotect, NativeBiometricEngine, SensorSelection,
-    UnifiedSensorBus,
+    NativeBiometricEngine, SensorSelection, SharedVirtualIdVault, UnifiedSensorBus,
+    VaultIdentitySummary,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -187,7 +187,9 @@ struct LivingAvatarApp {
     sensor_bus: UnifiedSensorBus,
     biometrics: Option<NativeBiometricEngine>,
     duplex: DuplexOrchestrator,
-    enrolled_face_sealed: Option<Vec<u8>>,
+    virtual_id_vault: Option<SharedVirtualIdVault>,
+    vault_identities: Vec<VaultIdentitySummary>,
+    selected_vault_did: Option<String>,
     last_bio_status: String,
     available_glbs: Vec<PathBuf>,
     gpu: Option<GpuWindowContext>,
@@ -235,6 +237,25 @@ impl LivingAvatarApp {
             Arc::clone(&job_guard),
             media_bridge,
         );
+        let vault_path = SharedVirtualIdVault::default_db_path(&repo_root);
+        let virtual_id_vault = SharedVirtualIdVault::open_or_create(&vault_path).ok();
+        let vault_identities = virtual_id_vault
+            .as_ref()
+            .and_then(|v| v.list_identities().ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|id| !id.revoked)
+            .collect::<Vec<_>>();
+        let selected_vault_did = vault_identities.last().map(|id| id.did.clone());
+        let last_bio_status = if let Some(ref did) = selected_vault_did {
+            format!(
+                "Shared SQLite Vault ready ({} active DID(s); selected {}).",
+                vault_identities.len(),
+                &did[..did.len().min(26)]
+            )
+        } else {
+            "Shared DPAPI + AES-256-GCM SQLite Vault ready (0 DIDs enrolled).".to_string()
+        };
         if !window_smoke {
             // Pre-warm CPU faster-whisper tiny.en immediately in the background (0 MiB VRAM, no mic opened)
             duplex.warmup_whisper_async();
@@ -277,8 +298,10 @@ impl LivingAvatarApp {
             sensor_bus,
             biometrics,
             duplex,
-            enrolled_face_sealed: None,
-            last_bio_status: "No active session biometric check run yet.".to_string(),
+            virtual_id_vault,
+            vault_identities,
+            selected_vault_did,
+            last_bio_status,
             available_glbs,
             gpu: None,
             window_mode: initial_window_mode,
@@ -358,66 +381,96 @@ impl LivingAvatarApp {
         }
     }
 
-    fn run_native_biometric_seal_or_verify(&mut self) {
-        let Some(bio) = &self.biometrics else {
-            self.last_bio_status = "ONNX Biometric engine unavailable.".to_string();
+    fn capture_face_embedding_512d(&self) -> Result<([f32; 512], &'static str), String> {
+        let bio = self
+            .biometrics
+            .as_ref()
+            .ok_or_else(|| "ONNX Biometric engine unavailable.".to_string())?;
+        let (w, h, bgra, bbox, liveness_src) =
+            if let Some((rw, rh, ref buf)) = self.sensor_bus.latest_rgb_frame {
+                let src = match self.sensor_bus.active_selection() {
+                    SensorSelection::KinectV1(_) => "kinect_3d_depth_veto",
+                    SensorSelection::UvcRgbCamera { .. } => "uvc_texture_liveness",
+                    SensorSelection::StandbySimulated => "standby_demo",
+                };
+                (rw, rh, buf.clone(), self.sensor_bus.latest_face_bbox, src)
+            } else {
+                let sw = 160u32;
+                let sh = 160u32;
+                let mut buf = vec![40u8; (sw * sh * 4) as usize];
+                for y in 24..136 {
+                    for x in 32..128 {
+                        let i = ((y * sw + x) * 4) as usize;
+                        buf[i] = 115;
+                        buf[i + 1] = 148;
+                        buf[i + 2] = 198;
+                        buf[i + 3] = 255;
+                    }
+                }
+                (sw, sh, buf, Some([32, 24, 96, 112]), "standby_demo")
+            };
+        let emb = bio.encode_face_bgra_512d_aligned(&bgra, w, h, bbox, None)?;
+        Ok((emb, liveness_src))
+    }
+
+    fn run_native_vault_enroll(&mut self) {
+        let (vec512, liveness_method) = match self.capture_face_embedding_512d() {
+            Ok(v) => v,
+            Err(e) => {
+                self.last_bio_status = format!("ArcFace ONNX error: {e}");
+                return;
+            }
+        };
+        let Some(ref vault) = self.virtual_id_vault else {
+            self.last_bio_status = "Shared Virtual ID SQLite Vault unavailable.".to_string();
             return;
         };
-
-        let (w, h, bgra, bbox) = if let Some((rw, rh, ref buf)) = self.sensor_bus.latest_rgb_frame {
-            (rw, rh, buf.clone(), self.sensor_bus.latest_face_bbox)
-        } else {
-            let sw = 160u32;
-            let sh = 160u32;
-            let mut buf = vec![40u8; (sw * sh * 4) as usize];
-            for y in 24..136 {
-                for x in 32..128 {
-                    let i = ((y * sw + x) * 4) as usize;
-                    buf[i] = 115;
-                    buf[i + 1] = 148;
-                    buf[i + 2] = 198;
-                    buf[i + 3] = 255;
-                }
+        match vault.enroll_identity("Native Studio Operator", &vec512, None, liveness_method) {
+            Ok((did, _manifest)) => {
+                self.vault_identities = vault
+                    .list_identities()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|id| !id.revoked)
+                    .collect();
+                self.selected_vault_did = Some(did.clone());
+                self.last_bio_status = format!(
+                    "Enrolled & AES-256-GCM+DPAPI sealed in shared SQLite vault: {}",
+                    &did[..did.len().min(30)]
+                );
             }
-            (sw, sh, buf, Some([32, 24, 96, 112]))
+            Err(e) => self.last_bio_status = format!("Vault enrollment failed: {e}"),
+        }
+    }
+
+    fn run_native_vault_verify(&mut self) {
+        let Some(did) = self.selected_vault_did.clone() else {
+            self.run_native_vault_enroll();
+            return;
         };
-
-        match bio.encode_face_bgra_512d(&bgra, w, h, bbox) {
-            Ok(vec512) => {
-                if let Some(ref sealed) = self.enrolled_face_sealed {
-                    match dpapi_unprotect(sealed) {
-                        Ok(raw_bytes) if raw_bytes.len() == 512 * 4 => {
-                            let mut stored = [0.0f32; 512];
-                            for (i, &chunk) in raw_bytes.as_chunks::<4>().0.iter().enumerate() {
-                                stored[i] = f32::from_le_bytes(chunk);
-                            }
-                            let sim = cosine_similarity(&vec512, &stored);
-                            self.last_bio_status = format!(
-                                "DPAPI Unsealed + 512-D ArcFace Verified: cos={sim:.4} ({})",
-                                if sim >= 0.72 { "MATCH" } else { "MISMATCH" }
-                            );
-                        }
-                        _ => {
-                            self.last_bio_status = "DPAPI unseal error.".to_string();
-                        }
-                    }
-                } else {
-                    let mut raw_bytes = Vec::with_capacity(512 * 4);
-                    for f in vec512 {
-                        raw_bytes.extend_from_slice(&f.to_le_bytes());
-                    }
-                    match dpapi_protect(&raw_bytes) {
-                        Ok(sealed) => {
-                            self.enrolled_face_sealed = Some(sealed);
-                            self.last_bio_status =
-                                "Enrolled 512-D ArcFace template & sealed with Windows DPAPI (click again to Verify)."
-                                    .to_string();
-                        }
-                        Err(e) => self.last_bio_status = format!("DPAPI seal failed: {e}"),
-                    }
-                }
+        let (vec512, _src) = match self.capture_face_embedding_512d() {
+            Ok(v) => v,
+            Err(e) => {
+                self.last_bio_status = format!("ArcFace ONNX error: {e}");
+                return;
             }
-            Err(e) => self.last_bio_status = format!("ArcFace ONNX error: {e}"),
+        };
+        let Some(ref vault) = self.virtual_id_vault else {
+            self.last_bio_status = "Shared Virtual ID SQLite Vault unavailable.".to_string();
+            return;
+        };
+        match vault.verify_identity(&did, Some(&vec512), None, 0.72, 0.70, false) {
+            Ok(res) => {
+                let sim_s = res
+                    .face_similarity
+                    .map(|s| format!("{s:.4}"))
+                    .unwrap_or_else(|| "n/a".to_string());
+                self.last_bio_status = format!(
+                    "Shared Vault Verified={} ({}) | cos={} | tier={}",
+                    res.verified, res.reason, sim_s, res.assurance_tier
+                );
+            }
+            Err(e) => self.last_bio_status = format!("Vault verify error: {e}"),
         }
     }
 
@@ -499,7 +552,8 @@ impl LivingAvatarApp {
         let mut want_activate: Option<SensorSelection> = None;
         let mut want_capture_uv = false;
         let mut want_select_persona: Option<usize> = None;
-        let mut want_bio_check = false;
+        let mut want_bio_enroll = false;
+        let mut want_bio_verify = false;
         let mut want_load_glb: Option<PathBuf> = None;
         let mut want_clear_glb = false;
         let mut want_rescan_glbs = false;
@@ -977,18 +1031,24 @@ impl LivingAvatarApp {
 
                     ui.separator();
                     ui.label(
-                        egui::RichText::new("5. OFFICIAL VIRTUAL ID (NATIVE ONNX + DPAPI)")
+                        egui::RichText::new("5. OFFICIAL VIRTUAL ID (SHARED DPAPI + AES-256-GCM)")
                             .strong()
                             .color(egui::Color32::from_rgb(34, 211, 238)),
                     );
-                    let btn_text = if self.enrolled_face_sealed.is_none() {
-                        "Enroll & DPAPI-Seal 512-D Face (0 MiB VRAM)"
-                    } else {
-                        "Verify Live 512-D Face vs DPAPI Template"
-                    };
-                    if ui.button(btn_text).clicked() {
-                        want_bio_check = true;
-                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Enroll W3C DID").clicked() {
+                            want_bio_enroll = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                self.selected_vault_did.is_some(),
+                                egui::Button::new("Verify vs Vault DID"),
+                            )
+                            .clicked()
+                        {
+                            want_bio_verify = true;
+                        }
+                    });
                     ui.label(
                         egui::RichText::new(&self.last_bio_status)
                             .monospace()
@@ -1114,8 +1174,11 @@ impl LivingAvatarApp {
         if want_capture_uv {
             self.capture_uv_likeness();
         }
-        if want_bio_check {
-            self.run_native_biometric_seal_or_verify();
+        if want_bio_enroll {
+            self.run_native_vault_enroll();
+        }
+        if want_bio_verify {
+            self.run_native_vault_verify();
         }
         if want_rescan_glbs {
             self.available_glbs = discover_glb_files(&self.repo_root);
@@ -1689,6 +1752,69 @@ fn run_headless_gpu_smoke(repo_root: &Path) -> Result<(), String> {
         "  [GPU-OK ] {} ({:?}) rendered 4 CC0-PBR ({}) + Photoreal ({} personas) passes in {:.2} ms",
         info.name, info.backend, has_cc0, persona_count, elapsed_ms
     );
+
+    if let Some(ref cc0) = renderer.cc0_rig {
+        let cfg = renderer.cc0_config.clone();
+        let cpu_iters = 5u32;
+        let t_cpu = Instant::now();
+        for i in 0..cpu_iters {
+            let _ = cc0.build_posed_scene(
+                &cfg,
+                &bs,
+                &gaze,
+                8.0 + (i as f32),
+                -3.0,
+                1.5,
+                i as f32 * 0.016,
+                0.7,
+            );
+        }
+        let cpu_ms = t_cpu.elapsed().as_secs_f64() * 1000.0 / (cpu_iters as f64);
+
+        let gpu_iters = 20u32;
+        let t_pose = Instant::now();
+        for i in 0..gpu_iters {
+            let _ = cc0.build_gpu_skinning_frame(
+                &cfg,
+                &bs,
+                &gaze,
+                8.0 + (i as f32) * 0.5,
+                -3.0,
+                1.5,
+                i as f32 * 0.016,
+                0.7,
+            );
+        }
+        let pose_ms = t_pose.elapsed().as_secs_f64() * 1000.0 / (gpu_iters as f64);
+
+        let t_gpu = Instant::now();
+        for i in 0..gpu_iters {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("gpu_skin_bench_enc"),
+            });
+            renderer.render_avatar_pass(
+                &device,
+                &queue,
+                &mut encoder,
+                &view,
+                WindowDisplayMode::DesktopStudio,
+                AvatarRenderMode::Twin3DVrm,
+                8.0 + (i as f32) * 0.5,
+                -3.0,
+                1.5,
+                &bs,
+                &gaze,
+                true,
+            );
+            queue.submit(std::iter::once(encoder.finish()));
+        }
+        device.poll(wgpu::Maintain::Wait);
+        let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0 / (gpu_iters as f64);
+        let speedup = if gpu_ms > 1e-4 { cpu_ms / gpu_ms } else { 0.0 };
+        println!(
+            "  [SKIN-OK] CC0 163-Bone GPU-WGSL={gpu_ms:.2} ms/frame (CPU pose solve {pose_ms:.3} ms) vs Legacy CPU={cpu_ms:.2} ms/frame ({speedup:.1}x speedup)"
+        );
+    }
     Ok(())
 }
 
@@ -1832,7 +1958,7 @@ fn run_cli_probe(
             .unwrap_or_else(|_| r"G:\ImpressionCore_Runtime".to_string()),
     );
     println!("========================================================================");
-    println!(" ImpressionCore Native Living Avatar Engine v1.2.1 (CC0 PBR + Duplex)");
+    println!(" ImpressionCore Native Living Avatar Engine v1.3.0 (GPU-WGSL PBR + Duplex)");
     println!("========================================================================");
     let job = Arc::new(Win32KillOnCloseJob::new()?);
     println!("  [READY  ] Win32 Process Containment  -> JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE");
@@ -1864,6 +1990,27 @@ fn run_cli_probe(
     );
     if let Some(cc0_dir) = discover_cc0_human_dir(repo_root) {
         check_asset("CC0 163-Bone Human Rig", &cc0_dir);
+    }
+    let vault_path = SharedVirtualIdVault::default_db_path(repo_root);
+    if vault_path.is_file() {
+        match SharedVirtualIdVault::open_or_create(&vault_path)
+            .and_then(|v| v.list_identities())
+        {
+            Ok(ids) => {
+                let active = ids.iter().filter(|i| !i.revoked).count();
+                println!(
+                    "  [READY  ] Shared Virtual ID Vault    -> {} active DID(s) in {}",
+                    active,
+                    vault_path.display()
+                );
+            }
+            Err(e) => println!("  [WARN   ] Shared Virtual ID Vault    -> {e}"),
+        }
+    } else {
+        println!(
+            "  [READY  ] Shared Virtual ID Vault    -> uninitialized ({})",
+            vault_path.display()
+        );
     }
 
     let bus = UnifiedSensorBus::discover_passive(repo_root);
@@ -1964,6 +2111,58 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .windows(2)
         .find(|w| w[0] == "--render-preview")
         .map(|w| PathBuf::from(&w[1]));
+    let vault_audit = args
+        .windows(3)
+        .find(|w| w[0] == "--vault-audit-did")
+        .map(|w| (PathBuf::from(&w[1]), w[2].clone()));
+    let vault_enroll_stdin = args
+        .windows(2)
+        .find(|w| w[0] == "--vault-enroll-stdin")
+        .map(|w| PathBuf::from(&w[1]));
+
+    if let Some((db_path, did)) = vault_audit {
+        let vault = SharedVirtualIdVault::open_or_create(&db_path)?;
+        let report = vault.audit_did_integrity(&did)?;
+        println!("{report}");
+        return Ok(());
+    }
+
+    if let Some(db_path) = vault_enroll_stdin {
+        use std::io::Read as _;
+        let mut raw = String::new();
+        std::io::stdin().read_to_string(&mut raw)?;
+        let req: serde_json::Value = serde_json::from_str(&raw)?;
+        let subject = req
+            .get("subject_name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("Native Rust Subject");
+        let face: Vec<f32> = req
+            .get("face_embedding")
+            .and_then(serde_json::Value::as_array)
+            .ok_or("missing face_embedding array")?
+            .iter()
+            .filter_map(serde_json::Value::as_f64)
+            .map(|v| v as f32)
+            .collect();
+        let voice: Option<Vec<f32>> = req
+            .get("voiceprint")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(serde_json::Value::as_f64)
+                    .map(|v| v as f32)
+                    .collect()
+            });
+        let vault = SharedVirtualIdVault::open_or_create(&db_path)?;
+        let (did, manifest) = vault.enroll_identity(
+            subject,
+            &face,
+            voice.as_deref(),
+            "kinect_3d_depth_veto",
+        )?;
+        println!("{}", serde_json::json!({ "status": "ENROLLED", "did": did, "manifest": manifest }));
+        return Ok(());
+    }
 
     if let Some(ref out_png) = preview_png {
         render_offscreen_preview_png(&repo_root, out_png, AvatarRenderMode::Twin3DVrm)?;

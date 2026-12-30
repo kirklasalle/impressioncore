@@ -39,7 +39,12 @@ from src.core.security.identity.virtual_id_vault import OfficialVirtualIDVault, 
 from src.inference.turboquant_kv_cache import TurboQuantKVCache
 from src.models.layers.mhc import MHCProjection
 from src.orchestrator.unified_triad import SAFE_LLM_NEXUS_COMMANDS
-from src.vision.biometric_encoders import VoiceprintEncoder, cosine_similarity
+from src.vision.biometric_encoders import (
+    ARCFACE_REF_5PTS,
+    VoiceprintEncoder,
+    cosine_similarity,
+    estimate_umeyama_similarity_2d,
+)
 
 
 def run_nov01_mhc_ablation(*, steps: int = 12, seed: int = 42) -> dict[str, Any]:
@@ -234,6 +239,11 @@ def run_nov03_native_avatar_probe(*, run_exe_probe: bool = False) -> dict[str, A
         report["probe_returncode"] = proc.returncode
         report["probe_wall_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
         report["gpu_smoke_ok"] = "[GPU-OK ]" in proc.stdout
+        report["gpu_skinning_ok"] = "[SKIN-OK]" in proc.stdout
+        for line in proc.stdout.splitlines():
+            if "[SKIN-OK]" in line:
+                report["gpu_skinning_summary"] = line.strip()
+                break
     return report
 
 
@@ -299,11 +309,21 @@ def run_nov04_virtual_id_and_kaldi_audit() -> dict[str, Any]:
             did, face_embedding=face_vec.tolist(), voiceprint=va1["embedding"]
         )["verified"]
 
+    # Verify Umeyama 5-point similarity recovery accuracy under rotation + scale + translation
+    theta = math.radians(18.0)
+    scale = 1.45
+    rot = np.array([[math.cos(theta), -math.sin(theta)], [math.sin(theta), math.cos(theta)]], dtype=np.float32)
+    src_5pts = (scale * (ARCFACE_REF_5PTS @ rot.T)) + np.array([42.0, 29.0], dtype=np.float32)
+    mat = estimate_umeyama_similarity_2d(src_5pts)
+    mapped = src_5pts @ mat[:, :2].T + mat[:, 2]
+    umeyama_max_err = float(np.linalg.norm(mapped - ARCFACE_REF_5PTS, axis=1).max())
+
     return {
         "voice_backend": va1["backend"],
         "voice_dim": va1["dim"],
         "same_speaker_cosine": round(same_sim, 5),
         "different_speaker_cosine": round(diff_sim, 5),
+        "umeyama_5pt_max_err_px": round(umeyama_max_err, 6),
         "did_prefix_ok": did.startswith("did:key:z"),
         "manifest_signature_valid": valid_sig,
         "manifest_tamper_rejected": tampered_rejected,

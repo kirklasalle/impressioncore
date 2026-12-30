@@ -9,8 +9,9 @@ use impression_avatar_core::{ArkIt52Weights, GazeKinematicsStep};
 use serde_json::Value;
 
 use crate::types::{
-    AlphaMode, Cc0CharacterConfig, Cc0EyeColor, Cc0HairStyle, Cc0SkinStyle, Mat4, MaterialKind,
-    PbrScene, PbrSubMesh, TextureAsset, Vec3,
+    AlphaMode, Cc0CharacterConfig, Cc0EyeColor, Cc0HairStyle, Cc0SkinStyle, GpuSkinnedSubMesh,
+    GpuSkinningFrame, Mat4, MaterialKind, PbrScene, PbrSubMesh, SkinnedPbrVertex, TextureAsset,
+    Vec3, MAX_SKIN_BONES,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1399,8 +1400,23 @@ impl Cc0HumanRig {
         })
     }
 
+    fn studio_focus_and_scale(&self, cfg: &Cc0CharacterConfig) -> (Vec3, f32) {
+        if cfg.full_body {
+            (Vec3::new(0.0, 0.05, 0.20), 0.145f32)
+        } else {
+            (
+                Vec3::new(
+                    0.0,
+                    self.head_rest_center.y - 0.15,
+                    self.head_rest_center.z + 0.15,
+                ),
+                0.72f32,
+            )
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
-    pub fn build_posed_scene(
+    fn solve_rig_pose(
         &self,
         cfg: &Cc0CharacterConfig,
         bs: &ArkIt52Weights,
@@ -1410,7 +1426,7 @@ impl Cc0HumanRig {
         head_roll_deg: f32,
         time_secs: f32,
         speech_energy: f32,
-    ) -> PbrScene {
+    ) -> (Vec<Mat4>, [Vec3; 2], Vec3, f32, f32, f32) {
         let skel = &self.skeleton;
         let n = skel.bones.len();
         let mut local_rot_delta: Vec<[f32; 4]> = vec![[0.0, 0.0, 0.0, 1.0]; n];
@@ -1579,18 +1595,335 @@ impl Cc0HumanRig {
             bone_mats[i] = parent_mat.mul(local_mat);
         }
 
-        let (focus, studio_scale) = if cfg.full_body {
-            (Vec3::new(0.0, 0.05, 0.20), 0.145f32)
-        } else {
-            (
-                Vec3::new(
-                    0.0,
-                    self.head_rest_center.y - 0.15,
-                    self.head_rest_center.z + 0.15,
-                ),
-                0.72f32,
-            )
+        let (focus, studio_scale) = self.studio_focus_and_scale(cfg);
+        let to_studio = move |p: Vec3| p.sub(focus).scale(studio_scale);
+
+        let mut eye_centers = [Vec3::new(-0.22, 0.14, 0.48), Vec3::new(0.22, 0.14, 0.48)];
+        if let Some(el) = skel.bone_idx("eye.L") {
+            eye_centers[0] = to_studio(bone_mats[el].transform_point(skel.bones[el].rest_head));
+        }
+        if let Some(er) = skel.bone_idx("eye.R") {
+            eye_centers[1] = to_studio(bone_mats[er].transform_point(skel.bones[er].rest_head));
+        }
+
+        let blink_m = blink_l.max(blink_r);
+        let mouth_open = (jaw_open + 0.35 * (funnel + smile_l)).clamp(0.0, 1.0);
+        (bone_mats, eye_centers, focus, studio_scale, blink_m, mouth_open)
+    }
+
+    /// Build static rest-pose GPU-skinned submeshes once per character config change.
+    pub fn build_rest_skinned_meshes(&self, cfg: &Cc0CharacterConfig) -> Vec<GpuSkinnedSubMesh> {
+        let (focus, studio_scale) = self.studio_focus_and_scale(cfg);
+        let rest_bust_cutoff_y = focus.y - (2.35 / studio_scale);
+        let inv_scale = 1.0 / studio_scale.max(1e-4);
+
+        let pack_rest_mesh = |pf: &PreFittedMesh,
+                              base_rgb: [u8; 3],
+                              uses_hair_tint: bool,
+                              albedo_override: Option<TextureAsset>,
+                              bust_cull: Option<f32>,
+                              hair_style_opt: Option<Cc0HairStyle>|
+         -> GpuSkinnedSubMesh {
+            let v_count = pf.rest_positions.len();
+            let rest_fwd_z = pf.seat_head_fwd_offset * inv_scale;
+            let mut positions = Vec::with_capacity(v_count);
+            for &rp in &pf.rest_positions {
+                positions.push(Vec3::new(rp.x, rp.y, rp.z + rest_fwd_z));
+            }
+            let indices_tri: Vec<[u32; 3]> = if let Some(min_y) = bust_cull {
+                pf.indices
+                    .iter()
+                    .zip(pf.tri_min_rest_y.iter())
+                    .filter_map(|(&tri, &ry)| if ry >= min_y { Some(tri) } else { None })
+                    .collect()
+            } else {
+                pf.indices.clone()
+            };
+
+            let mut sm = PbrSubMesh::new(
+                &pf.name,
+                pf.material,
+                base_rgb,
+                pf.roughness,
+                pf.metallic,
+                pf.alpha_mode,
+                pf.double_sided,
+            );
+            sm.positions = positions;
+            sm.uvs = pf.uvs.clone();
+            sm.colors = pf.colors.clone();
+            sm.indices = indices_tri;
+            sm.recompute_normals();
+
+            // Pre-bake outward welded-normal hair shell offset & hair style shaping in rest space
+            if let Some(hair_style) = hair_style_opt {
+                let hc = self.head_rest_center;
+                let eye_y = self.eye_mid_rest.y;
+                let eye_z = self.eye_mid_rest.z;
+                let sstep = |e0: f32, e1: f32, x: f32| -> f32 {
+                    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+                    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+                };
+                let quant = |p: Vec3| -> [i32; 3] {
+                    [
+                        (p.x * 4000.0).round() as i32,
+                        (p.y * 4000.0).round() as i32,
+                        (p.z * 4000.0).round() as i32,
+                    ]
+                };
+                let mut welded_n: HashMap<[i32; 3], Vec3> =
+                    HashMap::with_capacity(sm.positions.len());
+                for i in 0..sm.positions.len() {
+                    let k = quant(sm.positions[i]);
+                    let entry = welded_n.entry(k).or_insert(Vec3::ZERO);
+                    *entry = entry.add(sm.normals[i]);
+                }
+                for i in 0..sm.positions.len() {
+                    let p = sm.positions[i];
+                    let n_dir = welded_n
+                        .get(&quant(p))
+                        .copied()
+                        .unwrap_or(sm.normals[i])
+                        .normalize();
+                    let front_t = (((p.z - eye_z) * studio_scale - 0.08) / 0.35).clamp(0.0, 1.0)
+                        * (((p.y - eye_y) * studio_scale - 0.16) / 0.25).clamp(0.0, 1.0);
+                    let mut np = p.add(n_dir.scale((0.011 - 0.006 * front_t) * inv_scale));
+                    match hair_style {
+                        Cc0HairStyle::SidePart => {
+                            if (np.y - hc.y) * studio_scale > 0.05 {
+                                np.x += 0.012 * inv_scale;
+                                let pw = (1.0
+                                    - ((((np.x - hc.x) * studio_scale) + 0.14).abs() / 0.28)
+                                        .clamp(0.0, 1.0))
+                                .max(0.0);
+                                np.y += (0.018 * pw) * inv_scale;
+                            }
+                        }
+                        Cc0HairStyle::LongBob => {
+                            let pivot_y = eye_y + 0.52 * inv_scale;
+                            if np.y < pivot_y {
+                                let dz_s = (np.z - eye_z) * studio_scale;
+                                let dx_s = (np.x - hc.x).abs() * studio_scale;
+                                let fb = sstep(-0.16, 0.04, dz_s) * (1.0 - sstep(0.35, 0.54, dx_s));
+                                np.y = pivot_y - (pivot_y - np.y) * (1.0 - 0.66 * fb);
+                            }
+                        }
+                        _ => {}
+                    }
+                    sm.positions[i] = np;
+                }
+                sm.recompute_normals();
+            }
+            sm.recompute_tangents();
+
+            let mut vertices = Vec::with_capacity(sm.positions.len());
+            for i in 0..sm.positions.len() {
+                let p = sm.positions[i];
+                let n = sm
+                    .normals
+                    .get(i)
+                    .copied()
+                    .unwrap_or(Vec3::new(0.0, 0.0, 1.0));
+                let uv = sm.uvs.get(i).copied().unwrap_or([0.5, 0.5]);
+                let t = sm
+                    .tangents
+                    .get(i)
+                    .copied()
+                    .unwrap_or([1.0, 0.0, 0.0, 1.0]);
+                let c = sm.colors.get(i).copied().unwrap_or([1.0, 1.0, 1.0, 1.0]);
+                let inf = pf.influences[i];
+                let mut w = inf.weights;
+                let mut j = [
+                    inf.joints[0] as u32,
+                    inf.joints[1] as u32,
+                    inf.joints[2] as u32,
+                    inf.joints[3] as u32,
+                ];
+                let sum_w = w[0] + w[1] + w[2] + w[3];
+                if sum_w > 1e-5 {
+                    let inv_w = 1.0 / sum_w;
+                    w[0] *= inv_w;
+                    w[1] *= inv_w;
+                    w[2] *= inv_w;
+                    w[3] *= inv_w;
+                } else {
+                    j = [0, 0, 0, 0];
+                    w = [1.0, 0.0, 0.0, 0.0];
+                }
+                vertices.push(SkinnedPbrVertex {
+                    position: [p.x, p.y, p.z],
+                    normal: [n.x, n.y, n.z],
+                    uv,
+                    tangent: t,
+                    color: c,
+                    joints: j,
+                    weights: w,
+                });
+            }
+
+            let mut indices = Vec::with_capacity(sm.indices.len() * 3);
+            for tri in &sm.indices {
+                indices.extend_from_slice(tri);
+            }
+
+            let custom_albedo = albedo_override.or_else(|| pf.albedo.clone());
+            let is_scanned_asset = custom_albedo.is_some();
+            GpuSkinnedSubMesh {
+                name: pf.name.clone(),
+                vertices,
+                indices,
+                material: pf.material,
+                base_color_rgb: base_rgb,
+                uses_hair_tint,
+                roughness: pf.roughness,
+                metallic: pf.metallic,
+                alpha_mode: pf.alpha_mode,
+                double_sided: pf.double_sided,
+                is_scanned_asset,
+                custom_albedo,
+                custom_normal: pf.normal.clone(),
+            }
         };
+
+        let mut out = Vec::with_capacity(10);
+        let chosen_skin = match cfg.skin_style {
+            Cc0SkinStyle::Male => self.skin_male.clone().or_else(|| self.skin_female.clone()),
+            Cc0SkinStyle::Female => self.skin_female.clone().or_else(|| self.skin_male.clone()),
+        };
+        let body_cull = if cfg.full_body {
+            None
+        } else {
+            Some(rest_bust_cutoff_y)
+        };
+        out.push(pack_rest_mesh(
+            &self.body,
+            [255, 255, 255],
+            false,
+            chosen_skin,
+            body_cull,
+            None,
+        ));
+
+        if let Some(ref ei) = self.eyes_inner {
+            let eye_tex = match cfg.eye_color {
+                Cc0EyeColor::Blue => self.eye_blue.clone().or_else(|| self.eye_brown.clone()),
+                Cc0EyeColor::Green => self.eye_green.clone().or_else(|| self.eye_brown.clone()),
+                Cc0EyeColor::Brown => self.eye_brown.clone(),
+            };
+            out.push(pack_rest_mesh(ei, [255, 255, 255], false, eye_tex, None, None));
+        }
+        if let Some(ref ec) = self.eyes_cornea {
+            out.push(pack_rest_mesh(ec, [255, 255, 255], false, None, None, None));
+        }
+        if let Some(ref t) = self.teeth {
+            out.push(pack_rest_mesh(t, [255, 255, 255], false, None, None, None));
+        }
+        if let Some(ref tg) = self.tongue {
+            out.push(pack_rest_mesh(tg, [255, 255, 255], false, None, None, None));
+        }
+        if let Some(ref eb) = self.eyebrow {
+            out.push(pack_rest_mesh(eb, cfg.hair_rgb, true, None, None, None));
+        }
+        if let Some(ref el) = self.eyelashes {
+            out.push(pack_rest_mesh(el, [32, 24, 22], false, None, None, None));
+        }
+
+        let hair_asset = match cfg.hair_style {
+            Cc0HairStyle::None => None,
+            Cc0HairStyle::ShortCrop | Cc0HairStyle::SidePart => {
+                self.hair_short.as_ref().or(self.hair_bob.as_ref())
+            }
+            Cc0HairStyle::LongBob => self.hair_bob.as_ref().or(self.hair_short.as_ref()),
+            Cc0HairStyle::Afro => self.hair_afro.as_ref().or(self.hair_short.as_ref()),
+        };
+        if let Some(hair) = hair_asset {
+            out.push(pack_rest_mesh(
+                hair,
+                cfg.hair_rgb,
+                true,
+                None,
+                None,
+                Some(cfg.hair_style),
+            ));
+        }
+        if let Some(ref sh) = self.shirt {
+            let tint = if self.shirt_is_colored {
+                [255, 255, 255]
+            } else {
+                [66, 84, 114]
+            };
+            let shirt_cull = if cfg.full_body {
+                None
+            } else {
+                Some(focus.y - (2.40 / studio_scale))
+            };
+            out.push(pack_rest_mesh(sh, tint, false, None, shirt_cull, None));
+        }
+        out
+    }
+
+    /// Solve 163 bone matrices on CPU (<0.1 ms) premultiplied into studio space for WGSL GPU skinning.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_gpu_skinning_frame(
+        &self,
+        cfg: &Cc0CharacterConfig,
+        bs: &ArkIt52Weights,
+        gaze: &GazeKinematicsStep,
+        head_yaw_deg: f32,
+        head_pitch_deg: f32,
+        head_roll_deg: f32,
+        time_secs: f32,
+        speech_energy: f32,
+    ) -> GpuSkinningFrame {
+        let (bone_mats, eye_centers, focus, studio_scale, blink_m, mouth_open) = self.solve_rig_pose(
+            cfg,
+            bs,
+            gaze,
+            head_yaw_deg,
+            head_pitch_deg,
+            head_roll_deg,
+            time_secs,
+            speech_energy,
+        );
+        let studio_from_rest =
+            Mat4::from_uniform_scale(studio_scale).mul(Mat4::from_translation(focus.scale(-1.0)));
+        let count = bone_mats.len().min(MAX_SKIN_BONES);
+        let mut out_mats = Vec::with_capacity(count);
+        for bm in bone_mats.iter().take(count) {
+            out_mats.push(studio_from_rest.mul(*bm).to_cols_2d());
+        }
+        GpuSkinningFrame {
+            bone_matrices: out_mats,
+            eye_centers,
+            eye_radius: 0.095,
+            blink_m,
+            mouth_open,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_posed_scene(
+        &self,
+        cfg: &Cc0CharacterConfig,
+        bs: &ArkIt52Weights,
+        gaze: &GazeKinematicsStep,
+        head_yaw_deg: f32,
+        head_pitch_deg: f32,
+        head_roll_deg: f32,
+        time_secs: f32,
+        speech_energy: f32,
+    ) -> PbrScene {
+        let skel = &self.skeleton;
+        let (bone_mats, eye_centers, focus, studio_scale, blink_m, mouth_open) = self.solve_rig_pose(
+            cfg,
+            bs,
+            gaze,
+            head_yaw_deg,
+            head_pitch_deg,
+            head_roll_deg,
+            time_secs,
+            speech_energy,
+        );
         let to_studio = move |p: Vec3| p.sub(focus).scale(studio_scale);
         let rest_bust_cutoff_y = focus.y - (2.35 / studio_scale);
 
@@ -1601,14 +1934,6 @@ impl Cc0HumanRig {
         let head_fwd = to_studio(head_mat.transform_point(Vec3::new(0.0, 0.0, 1.0)))
             .sub(to_studio(head_mat.transform_point(Vec3::ZERO)))
             .normalize();
-
-        let mut eye_centers = [Vec3::new(-0.22, 0.14, 0.48), Vec3::new(0.22, 0.14, 0.48)];
-        if let Some(el) = skel.bone_idx("eye.L") {
-            eye_centers[0] = to_studio(bone_mats[el].transform_point(skel.bones[el].rest_head));
-        }
-        if let Some(er) = skel.bone_idx("eye.R") {
-            eye_centers[1] = to_studio(bone_mats[er].transform_point(skel.bones[er].rest_head));
-        }
 
         let skin_mesh = |pf: &PreFittedMesh,
                          base_rgb: [u8; 3],
@@ -1681,7 +2006,6 @@ impl Cc0HumanRig {
                 Cc0EyeColor::Brown => self.eye_brown.clone(),
             };
             let mut sm = skin_mesh(ei, [255, 255, 255], eye_tex, None);
-            let blink_m = blink_l.max(blink_r);
             for c in &mut sm.colors {
                 c[1] = blink_m;
             }
@@ -1691,7 +2015,6 @@ impl Cc0HumanRig {
             submeshes.push(skin_mesh(ec, [255, 255, 255], None, None));
         }
 
-        let mouth_open = (jaw_open + 0.35 * (funnel + smile_l)).clamp(0.0, 1.0);
         if let Some(ref t) = self.teeth {
             let mut sm = skin_mesh(t, [255, 255, 255], None, None);
             for c in &mut sm.colors {

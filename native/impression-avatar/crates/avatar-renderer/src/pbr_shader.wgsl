@@ -15,7 +15,7 @@ struct GlobalUniforms {
 };
 
 struct MaterialUniforms {
-    base_color: vec4<f32>,    // rgb = linear tint, w = blush (Skin) or alpha factor
+    base_color: vec4<f32>,    // rgb = linear tint, w = blush (Skin), blink override (EyeInner), mouth_open mult (Teeth/Tongue)
     params: vec4<f32>,        // x = roughness, y = metallic, z = mat_kind, w = scanned_or_cutout
 };
 
@@ -23,6 +23,7 @@ struct MaterialUniforms {
 @group(0) @binding(1) var t_hdri: texture_2d<f32>;
 @group(0) @binding(2) var s_hdri: sampler;
 @group(0) @binding(3) var t_brdf: texture_2d<f32>;
+@group(0) @binding(4) var<storage, read> bone_mats: array<mat4x4<f32>>;
 
 @group(1) @binding(0) var<uniform> mat: MaterialUniforms;
 @group(1) @binding(1) var t_albedo: texture_2d<f32>;
@@ -35,6 +36,16 @@ struct VertexIn {
     @location(2) uv: vec2<f32>,
     @location(3) tangent: vec4<f32>,
     @location(4) color: vec4<f32>,
+};
+
+struct SkinnedVertexIn {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) tangent: vec4<f32>,
+    @location(4) color: vec4<f32>,
+    @location(5) joints: vec4<u32>,
+    @location(6) weights: vec4<f32>,
 };
 
 struct VertexOut {
@@ -104,6 +115,34 @@ fn vs_main(in: VertexIn) -> VertexOut {
     out.normal = in.normal;
     out.uv = in.uv;
     out.tangent = in.tangent;
+    out.color = in.color;
+    return out;
+}
+
+@vertex
+fn vs_skinned(in: SkinnedVertexIn) -> VertexOut {
+    let max_idx = max(arrayLength(&bone_mats), 1u) - 1u;
+    let m0 = bone_mats[min(in.joints.x, max_idx)];
+    let m1 = bone_mats[min(in.joints.y, max_idx)];
+    let m2 = bone_mats[min(in.joints.z, max_idx)];
+    let m3 = bone_mats[min(in.joints.w, max_idx)];
+    let skin_mat = m0 * in.weights.x + m1 * in.weights.y + m2 * in.weights.z + m3 * in.weights.w;
+
+    let world_pos = (skin_mat * vec4<f32>(in.position, 1.0)).xyz;
+    let rot3 = mat3x3<f32>(skin_mat[0].xyz, skin_mat[1].xyz, skin_mat[2].xyz);
+    let n_raw = rot3 * in.normal;
+    let n_len = length(n_raw);
+    let n_world = select(vec3<f32>(0.0, 0.0, 1.0), n_raw / n_len, n_len > 1e-6);
+    let t_raw = rot3 * in.tangent.xyz;
+    let t_len = length(t_raw);
+    let t_world = select(vec3<f32>(1.0, 0.0, 0.0), t_raw / t_len, t_len > 1e-6);
+
+    var out: VertexOut;
+    out.clip_pos = g.view_proj * vec4<f32>(world_pos, 1.0);
+    out.world_pos = world_pos;
+    out.normal = n_world;
+    out.uv = in.uv;
+    out.tangent = vec4<f32>(t_world, in.tangent.w);
     out.color = in.color;
     return out;
 }
@@ -336,7 +375,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
     if kind == 1u {
         let is_scanned_eye = mat.params.w > 0.5;
         let is_iris = in.color.r > 0.5;
-        let blink = in.color.g;
+        let blink = clamp(max(in.color.g, mat.base_color.w), 0.0, 1.0);
         let local_y = in.color.b;
         var sample_uv = in.uv;
         if is_iris {
@@ -454,7 +493,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
     // Material 4 & 5: Oral Cavity (Teeth & Gums/Tongue) with Mouth-Open AO
     // ------------------------------------------------------------------
     if kind == 4u || kind == 5u {
-        let mouth_open = clamp(in.color.a, 0.0, 1.0);
+        let mouth_open = clamp(in.color.a * mat.base_color.w, 0.0, 1.0);
         let oral_ao = mix(0.12, 0.94, smoothstep(0.03, 0.42, mouth_open));
         let rough_o = clamp(mat.params.x, 0.12, 0.42);
         let tint_o = select(vec3<f32>(1.0, 0.86, 0.84), vec3<f32>(0.95, 0.92, 0.87), kind == 4u);

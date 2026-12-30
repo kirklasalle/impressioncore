@@ -528,6 +528,65 @@ impl Drop for PiperZeroDiskTts {
 
 const MAX_NEXUS_SCAN_BYTES: usize = 4096;
 const MAX_NEXUS_DEPTH: usize = 8;
+const MAX_NEXUS_RESPONSE_CHARS: usize = 400;
+const MAX_NEXUS_EVAL_PER_TURN: usize = 4;
+
+#[derive(Clone)]
+pub struct NexusLiveContext {
+    pub repo_root: Option<PathBuf>,
+    pub job_guard: Option<Arc<Win32KillOnCloseJob>>,
+    pub history_turns: Vec<(String, String)>,
+    pub stt_ready: bool,
+    pub mic_enabled: bool,
+    pub piper_voice: String,
+    pub llama_online: bool,
+    pub active_epoch: u64,
+}
+
+impl Default for NexusLiveContext {
+    fn default() -> Self {
+        Self {
+            repo_root: None,
+            job_guard: None,
+            history_turns: Vec::new(),
+            stt_ready: false,
+            mic_enabled: false,
+            piper_voice: "standby".to_string(),
+            llama_online: false,
+            active_epoch: 0,
+        }
+    }
+}
+
+fn truncate_nexus_response(raw: &str) -> String {
+    let collapsed: String = raw
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' || c == '\t' { ' ' } else { c })
+        .collect();
+    let trimmed = collapsed.trim();
+    if trimmed.chars().count() <= MAX_NEXUS_RESPONSE_CHARS {
+        return trimmed.to_string();
+    }
+    let keep = MAX_NEXUS_RESPONSE_CHARS.saturating_sub(3);
+    let mut out: String = trimmed.chars().take(keep).collect();
+    out.push_str("...");
+    out
+}
+
+fn clip_snippet(text: &str, max_chars: usize) -> String {
+    let clean: String = text
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' || c == '\t' { ' ' } else { c })
+        .collect();
+    let trimmed = clean.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let mut s: String = trimmed.chars().take(max_chars.saturating_sub(3)).collect();
+        s.push_str("...");
+        s
+    }
+}
 
 fn is_nexus_verb(token: &str) -> bool {
     token.len() >= 3
@@ -631,10 +690,22 @@ fn find_blocked_nested_verb(inner: &str) -> Option<String> {
 }
 
 pub fn evaluate_nexus_l_expressions(text: &str) -> Vec<String> {
+    evaluate_nexus_l_expressions_live(text, &NexusLiveContext::default())
+}
+
+pub fn evaluate_nexus_l_expressions_live(text: &str, ctx: &NexusLiveContext) -> Vec<String> {
     let mut results = Vec::new();
+    let mut evaluated_count = 0usize;
 
     for (expr, max_depth) in extract_balanced_sexprs(text) {
+        if evaluated_count >= MAX_NEXUS_EVAL_PER_TURN {
+            results.push(format!(
+                "[Nexus-L BLOCKED] Exceeded max {MAX_NEXUS_EVAL_PER_TURN} command evaluations per turn"
+            ));
+            break;
+        }
         if max_depth > MAX_NEXUS_DEPTH {
+            evaluated_count += 1;
             results.push(format!(
                 "[Nexus-L BLOCKED] Nesting depth {max_depth} exceeds max cap {MAX_NEXUS_DEPTH}"
             ));
@@ -652,6 +723,7 @@ pub fn evaluate_nexus_l_expressions(text: &str) -> Vec<String> {
         if !is_nexus_verb(verb) {
             continue;
         }
+        evaluated_count += 1;
         let raw_arg = parts.next().unwrap_or("").trim();
         if let Some(blocked_child) = find_blocked_nested_verb(raw_arg) {
             results.push(format!(
@@ -666,16 +738,112 @@ pub fn evaluate_nexus_l_expressions(text: &str) -> Vec<String> {
             .replace("\\\"", "\"");
         if is_safe_nexus_command(verb) {
             let res = match verb {
-                "SYS-STAT" => {
-                    "[Nexus-L SYS-STAT] Native Rust+C++20 Avatar Online (60 FPS wgpu, 0 MiB VRAM TTS/ONNX)".to_string()
-                }
+                "SYS-STAT" => format!(
+                    "[Nexus-L SYS-STAT] Native GPU-Skinned 163-Bone Avatar | llama={} | stt_ready={} | mic={} | piper={} | turns={}/32 | epoch={}",
+                    if ctx.llama_online { "online" } else { "standby" },
+                    ctx.stt_ready,
+                    if ctx.mic_enabled { "on" } else { "off" },
+                    ctx.piper_voice,
+                    ctx.history_turns.len(),
+                    ctx.active_epoch,
+                ),
                 "LOG" => format!("[Nexus-L LOG] {arg}"),
-                "CONTEXT-STATS" => format!("[Nexus-L CONTEXT-STATS] Bounded 32-turn window active ({arg})"),
-                "CONTEXT-LIST" => format!("[Nexus-L CONTEXT-LIST] Active read-only context scopes ({arg})"),
-                "MEMORY-SUMMARY" => format!("[Nexus-L MEMORY-SUMMARY] Read-only memory summary ({arg})"),
+                "CONTEXT-STATS" => {
+                    let total_chars: usize = ctx
+                        .history_turns
+                        .iter()
+                        .map(|(u, a)| u.chars().count() + a.chars().count())
+                        .sum();
+                    format!(
+                        "[Nexus-L CONTEXT-STATS] turns={}/32 | chars={} | epoch={}",
+                        ctx.history_turns.len(),
+                        total_chars,
+                        ctx.active_epoch,
+                    )
+                }
+                "CONTEXT-LIST" => {
+                    if ctx.history_turns.is_empty() {
+                        "[Nexus-L CONTEXT-LIST] 0 active turns in session window".to_string()
+                    } else {
+                        let start = ctx.history_turns.len().saturating_sub(6);
+                        let items: Vec<String> = ctx.history_turns[start..]
+                            .iter()
+                            .enumerate()
+                            .map(|(i, (u, _))| format!("#{}: {}", start + i + 1, clip_snippet(u, 42)))
+                            .collect();
+                        format!("[Nexus-L CONTEXT-LIST] {}", items.join(" | "))
+                    }
+                }
+                "MEMORY-SUMMARY" | "MEMORY-RECALL" => {
+                    if ctx.history_turns.is_empty() {
+                        "[Nexus-L MEMORY-SUMMARY] No prior conversation turns recorded.".to_string()
+                    } else {
+                        let start = ctx.history_turns.len().saturating_sub(3);
+                        let items: Vec<String> = ctx.history_turns[start..]
+                            .iter()
+                            .enumerate()
+                            .map(|(i, (u, a))| {
+                                format!(
+                                    "T{} U:'{}' A:'{}'",
+                                    start + i + 1,
+                                    clip_snippet(u, 36),
+                                    clip_snippet(a, 44)
+                                )
+                            })
+                            .collect();
+                        format!("[Nexus-L {verb}] {}", items.join(" ; "))
+                    }
+                }
+                "MEMORY-SEARCH" | "CONTEXT-SEARCH" => {
+                    let q = arg.trim().to_ascii_lowercase();
+                    if q.is_empty() {
+                        format!("[Nexus-L {verb}] Empty search query")
+                    } else {
+                        let mut hits = Vec::new();
+                        for (idx, (u, a)) in ctx.history_turns.iter().enumerate().rev() {
+                            if u.to_ascii_lowercase().contains(&q)
+                                || a.to_ascii_lowercase().contains(&q)
+                            {
+                                hits.push(format!(
+                                    "T{}: U='{}' A='{}'",
+                                    idx + 1,
+                                    clip_snippet(u, 38),
+                                    clip_snippet(a, 48)
+                                ));
+                                if hits.len() >= 3 {
+                                    break;
+                                }
+                            }
+                        }
+                        if !hits.is_empty() {
+                            format!("[Nexus-L {verb}] {} match(es): {}", hits.len(), hits.join(" | "))
+                        } else if let (Some(ref root), Some(ref guard)) =
+                            (&ctx.repo_root, &ctx.job_guard)
+                        {
+                            match call_confined_mcp_tool(
+                                root,
+                                guard,
+                                "ids",
+                                "ids_search",
+                                json!({ "query": arg.trim(), "limit": 3 }),
+                            ) {
+                                Ok(mcp_out) => format!("[Nexus-L {verb} MCP:ids] {mcp_out}"),
+                                Err(_) => format!(
+                                    "[Nexus-L {verb}] 0 local turn matches for '{}'",
+                                    clip_snippet(arg.trim(), 48)
+                                ),
+                            }
+                        } else {
+                            format!(
+                                "[Nexus-L {verb}] 0 local turn matches for '{}'",
+                                clip_snippet(arg.trim(), 48)
+                            )
+                        }
+                    }
+                }
                 _ => format!("[Nexus-L {verb}] OK ({arg})"),
             };
-            results.push(res);
+            results.push(truncate_nexus_response(&res));
         } else {
             results.push(format!(
                 "[Nexus-L BLOCKED] Command '{verb}' denied by 10 Laws allowlist"
@@ -831,7 +999,7 @@ pub fn call_confined_mcp_tool(
             "params": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": { "name": "impression-avatar-native", "version": "1.2.1" }
+                "clientInfo": { "name": "impression-avatar-native", "version": "1.3.0" }
             }
         });
         writeln!(stdin, "{init_req}").map_err(|e| e.to_string())?;
@@ -1280,6 +1448,7 @@ enum SttWorkerCmd {
 
 pub struct DuplexOrchestrator {
     repo_root: PathBuf,
+    job_guard: Arc<Win32KillOnCloseJob>,
     media_bridge: Option<Arc<MediaOrtBridge>>,
     piper: Option<Arc<PiperZeroDiskTts>>,
     llama_child: Arc<Mutex<Option<Child>>>,
@@ -1332,7 +1501,11 @@ impl DuplexOrchestrator {
             .map(|mb| mb.preferred_wasapi_mic_index())
             .unwrap_or(-1);
 
-        let stt_tx = Self::spawn_optional_whisper_worker(&repo_root, job_guard, ui_tx.clone());
+        let stt_tx = Self::spawn_optional_whisper_worker(
+            &repo_root,
+            Arc::clone(&job_guard),
+            ui_tx.clone(),
+        );
         let stt_status_label = if stt_tx.is_some() {
             "STANDBY (faster-whisper tiny.en)".to_string()
         } else {
@@ -1341,6 +1514,7 @@ impl DuplexOrchestrator {
 
         Self {
             repo_root,
+            job_guard,
             media_bridge,
             piper,
             llama_child: Arc::new(Mutex::new(None)),
@@ -1776,6 +1950,11 @@ impl DuplexOrchestrator {
         let active_ep = Arc::clone(&self.active_epoch);
         let piper_opt = self.piper.as_ref().map(Arc::clone);
         let hist_arc = Arc::clone(&self.history);
+        let nexus_repo_root = self.repo_root.clone();
+        let nexus_job_guard = Arc::clone(&self.job_guard);
+        let nexus_stt_ready = self.stt_ready;
+        let nexus_mic_enabled = self.duplex_mic_enabled;
+        let nexus_piper_voice = self.piper_voice_label();
 
         thread::Builder::new()
             .name(format!("llm-sse-turn-{turn_epoch}"))
@@ -1938,7 +2117,21 @@ impl DuplexOrchestrator {
                     });
                 }
 
-                for notice in evaluate_nexus_l_expressions(&full_reply) {
+                let hist_snapshot = hist_arc
+                    .lock()
+                    .map(|h| h.clone())
+                    .unwrap_or_default();
+                let nexus_ctx = NexusLiveContext {
+                    repo_root: Some(nexus_repo_root),
+                    job_guard: Some(nexus_job_guard),
+                    history_turns: hist_snapshot,
+                    stt_ready: nexus_stt_ready,
+                    mic_enabled: nexus_mic_enabled,
+                    piper_voice: nexus_piper_voice,
+                    llama_online: true,
+                    active_epoch: turn_epoch,
+                };
+                for notice in evaluate_nexus_l_expressions_live(&full_reply, &nexus_ctx) {
                     let _ = tx.send(DuplexUiEvent::ToolNotice(notice));
                 }
 
@@ -2070,6 +2263,53 @@ mod tests {
         assert!(notices[0].contains("keep (nested) \"quotes\""));
         assert!(notices[1].contains("BLOCKED") && notices[1].contains("FILE-WRITE"));
         assert!(notices[2].contains("BLOCKED") && notices[2].contains("Nesting depth"));
+    }
+
+    #[test]
+    fn nexus_l_live_dispatch_reads_history_and_enforces_response_and_count_budgets() {
+        let ctx = NexusLiveContext {
+            repo_root: None,
+            job_guard: None,
+            history_turns: vec![
+                (
+                    "Check GPU skinning performance".to_string(),
+                    "163-bone WGSL skinning is running at 60 FPS.".to_string(),
+                ),
+                (
+                    "Verify DPAPI virtual ID vault".to_string(),
+                    "AES-256-GCM vault verified did:key:z6MkTest.".to_string(),
+                ),
+            ],
+            stt_ready: true,
+            mic_enabled: true,
+            piper_voice: "en_US-lessac-medium (22050 Hz raw PCM)".to_string(),
+            llama_online: true,
+            active_epoch: 7,
+        };
+        let notices = evaluate_nexus_l_expressions_live(
+            r#"(SYS-STAT) (CONTEXT-STATS) (MEMORY-SEARCH "WGSL") (CONTEXT-LIST)"#,
+            &ctx,
+        );
+        assert_eq!(notices.len(), 4);
+        assert!(notices[0].contains("llama=online") && notices[0].contains("turns=2/32"));
+        assert!(notices[1].contains("turns=2/32") && notices[1].contains("epoch=7"));
+        assert!(notices[2].contains("1 match(es)") && notices[2].contains("WGSL"));
+        assert!(notices[3].contains("#1:") && notices[3].contains("#2:"));
+
+        // Strict per-turn count cap (max 4 evaluations + 1 cap warning)
+        let burst = evaluate_nexus_l_expressions_live(
+            "(SYS-STAT) (SYS-STAT) (SYS-STAT) (SYS-STAT) (SYS-STAT)",
+            &ctx,
+        );
+        assert_eq!(burst.len(), 5);
+        assert!(burst[4].contains("BLOCKED") && burst[4].contains("max 4"));
+
+        // Strict 400-char response truncation cap
+        let huge = format!(r#"(LOG "{}")"#, "A".repeat(900));
+        let capped = evaluate_nexus_l_expressions_live(&huge, &ctx);
+        assert_eq!(capped.len(), 1);
+        assert!(capped[0].chars().count() <= MAX_NEXUS_RESPONSE_CHARS);
+        assert!(capped[0].ends_with("..."));
     }
 
     #[test]

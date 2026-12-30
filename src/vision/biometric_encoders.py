@@ -42,6 +42,66 @@ def cosine_similarity(vec_a: Sequence[float] | np.ndarray, vec_b: Sequence[float
 
 _BIOMETRICS_DIR = Path(__file__).resolve().parents[2] / "static" / "biometrics"
 
+# Canonical InsightFace / ArcFace 112x112 5-point facial template:
+# [left_eye, right_eye, nose_tip, left_mouth_corner, right_mouth_corner]
+ARCFACE_REF_5PTS = np.array(
+    [
+        [38.2946, 51.6963],
+        [73.5318, 51.5014],
+        [56.0252, 71.7366],
+        [41.5493, 92.3655],
+        [70.7299, 92.2041],
+    ],
+    dtype=np.float32,
+)
+
+
+def estimate_umeyama_similarity_2d(
+    src_5pts: Sequence[Sequence[float]] | np.ndarray,
+    dst_5pts: Sequence[Sequence[float]] | np.ndarray = ARCFACE_REF_5PTS,
+) -> np.ndarray:
+    """Closed-form orientation-preserving 2D Umeyama similarity transform `M` (2x3 float32)."""
+    src = np.asarray(src_5pts, dtype=np.float64)
+    dst = np.asarray(dst_5pts, dtype=np.float64)
+    if src.shape != (5, 2) or dst.shape != (5, 2):
+        raise ValueError("Umeyama 5-point alignment requires (5, 2) src and dst landmark arrays")
+    if not (np.all(np.isfinite(src)) and np.all(np.isfinite(dst))):
+        raise ValueError("Landmark coordinates must be finite")
+
+    src_mean = np.mean(src, axis=0)
+    dst_mean = np.mean(dst, axis=0)
+    sx = src - src_mean
+    dy = dst - dst_mean
+
+    var_src = float(np.sum(sx[:, 0] ** 2 + sx[:, 1] ** 2))
+    if var_src <= 1e-8:
+        raise ValueError("Degenerate source landmarks (zero variance)")
+
+    a = float(np.sum(sx[:, 0] * dy[:, 0] + sx[:, 1] * dy[:, 1])) / var_src
+    b = float(np.sum(sx[:, 0] * dy[:, 1] - sx[:, 1] * dy[:, 0])) / var_src
+    scale_sq = a * a + b * b
+    if scale_sq <= 1e-12:
+        raise ValueError("Degenerate similarity scale")
+
+    tx = float(dst_mean[0] - (a * src_mean[0] - b * src_mean[1]))
+    ty = float(dst_mean[1] - (b * src_mean[0] + a * src_mean[1]))
+    return np.array([[a, -b, tx], [b, a, ty]], dtype=np.float32)
+
+
+def align_face_5pt_112(
+    face_bgr: np.ndarray,
+    landmarks_5pt: Sequence[Sequence[float]] | np.ndarray,
+) -> np.ndarray:
+    """Warp `face_bgr` onto the canonical 112x112 ArcFace frame via 5-point Umeyama similarity."""
+    mat = estimate_umeyama_similarity_2d(landmarks_5pt, ARCFACE_REF_5PTS)
+    return cv2.warpAffine(
+        face_bgr,
+        mat,
+        (112, 112),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+
 
 class FaceBiometricEncoder:
     """Extracts 512-D L2-normalized face embeddings via InsightFace ONNX or local CPU fallback."""
@@ -103,15 +163,25 @@ class FaceBiometricEncoder:
         face_bgr: np.ndarray,
         *,
         bbox: Sequence[int] | None = None,
+        landmarks_5pt: Sequence[Sequence[float]] | np.ndarray | None = None,
     ) -> dict[str, Any]:
-        """Encode cropped or full BGR face image into a 512-D L2-normalized embedding."""
+        """Encode cropped, 5-point Umeyama-aligned, or full BGR face into a 512-D L2 embedding."""
         if face_bgr is None or face_bgr.size == 0:
             raise ValueError("face_bgr must not be empty")
 
-        roi_bgr, face_cropped = self._extract_face_roi(face_bgr, bbox=bbox)
+        aligned_5pt = False
+        if landmarks_5pt is not None:
+            roi_bgr = align_face_5pt_112(face_bgr, landmarks_5pt)
+            face_cropped = True
+            aligned_5pt = True
+        else:
+            roi_bgr, face_cropped = self._extract_face_roi(face_bgr, bbox=bbox)
 
         if self._session is not None:
-            rgb = cv2.resize(roi_bgr, (112, 112))[:, :, ::-1].astype(np.float32)
+            if roi_bgr.shape[0] == 112 and roi_bgr.shape[1] == 112:
+                rgb = roi_bgr[:, :, ::-1].astype(np.float32)
+            else:
+                rgb = cv2.resize(roi_bgr, (112, 112))[:, :, ::-1].astype(np.float32)
             blob = ((rgb - 127.5) / 128.0).transpose(2, 0, 1)[None, ...]
             input_name = self._session.get_inputs()[0].name
             out = self._session.run(None, {input_name: blob})[0]
@@ -121,6 +191,7 @@ class FaceBiometricEncoder:
                 "dim": int(emb.size),
                 "backend": self.backend_name,
                 "face_cropped": face_cropped,
+                "aligned_5pt": aligned_5pt,
             }
 
         # Deterministic CPU spatial-frequency + Sobel gradient descriptor (512-D, zero downloads)
@@ -131,10 +202,16 @@ class FaceBiometricEncoder:
         mag = np.sqrt(gx * gx + gy * gy)
 
         down_intensity = cv2.resize(gray, (16, 16), interpolation=cv2.INTER_AREA).reshape(-1)  # 256
-        down_grad = cv2.resize(mag, (16, 16), interpolation=cv2.INTER_AREA).reshape(-1)       # 256
+        down_grad = cv2.resize(mag, (16, 16), interpolation=cv2.INTER_AREA).reshape(-1)  # 256
         feat = np.concatenate([down_intensity - np.mean(down_intensity), down_grad - np.mean(down_grad)])
         emb = _l2_normalize(feat)
-        return {"embedding": emb.tolist(), "dim": int(emb.size), "backend": self.backend_name}
+        return {
+            "embedding": emb.tolist(),
+            "dim": int(emb.size),
+            "backend": self.backend_name,
+            "face_cropped": face_cropped,
+            "aligned_5pt": aligned_5pt,
+        }
 
 
 class VoiceprintEncoder:
@@ -173,6 +250,7 @@ class VoiceprintEncoder:
         f_min_hz: float = 20.0,
     ) -> np.ndarray:
         """Continuous-Mel Kaldi triangular filterbank (`1127 * ln(1 + f/700)`, zero dead low bins)."""
+
         def _hz_to_mel(hz: np.ndarray | float) -> np.ndarray | float:
             return 1127.0 * np.log(1.0 + np.asarray(hz, dtype=np.float32) / 700.0)
 
