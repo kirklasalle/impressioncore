@@ -526,44 +526,161 @@ impl Drop for PiperZeroDiskTts {
 // 4. `SAFE_LLM_NEXUS_COMMANDS` SANDBOX & `.mcp` JSON-RPC 2.0 STDIO CLIENT
 // ============================================================================
 
-pub fn evaluate_nexus_l_expressions(text: &str) -> Vec<String> {
-    let mut results = Vec::new();
-    let bytes = text.as_bytes();
-    let mut idx = 0usize;
+const MAX_NEXUS_SCAN_BYTES: usize = 4096;
+const MAX_NEXUS_DEPTH: usize = 8;
 
-    while idx < bytes.len() {
-        if bytes[idx] == b'(' {
-            if let Some(rel_end) = text[idx..].find(')') {
-                let inner = text[idx + 1..idx + rel_end].trim();
-                let mut parts = inner.splitn(2, char::is_whitespace);
-                if let Some(verb) = parts.next() {
-                    let looks_like_nexus = verb.len() >= 3
-                        && verb
-                            .chars()
-                            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-');
-                    if looks_like_nexus {
-                        let arg = parts.next().unwrap_or("").trim().trim_matches('"');
-                        if is_safe_nexus_command(verb) {
-                            let res = match verb {
-                                "SYS-STAT" => {
-                                    "[Nexus-L SYS-STAT] Native Rust+C++20 Avatar Online (60 FPS wgpu, 0 MiB VRAM TTS/ONNX)".to_string()
-                                }
-                                "LOG" => format!("[Nexus-L LOG] {arg}"),
-                                _ => format!("[Nexus-L {verb}] OK ({arg})"),
-                            };
-                            results.push(res);
-                        } else {
-                            results.push(format!(
-                                "[Nexus-L BLOCKED] Command '{verb}' denied by 10 Laws allowlist"
-                            ));
+fn is_nexus_verb(token: &str) -> bool {
+    token.len() >= 3
+        && token
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// Extract balanced top-level S-expressions while respecting double quotes, escapes, and depth caps.
+fn extract_balanced_sexprs(text: &str) -> Vec<(String, usize)> {
+    let bounded = if text.len() > MAX_NEXUS_SCAN_BYTES {
+        let end = text
+            .char_indices()
+            .map(|(i, _)| i)
+            .take_while(|&i| i <= MAX_NEXUS_SCAN_BYTES)
+            .last()
+            .unwrap_or(0);
+        &text[..end]
+    } else {
+        text
+    };
+
+    let mut out = Vec::new();
+    let chars: Vec<(usize, char)> = bounded.char_indices().collect();
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        if chars[i].1 != '(' {
+            i += 1;
+            continue;
+        }
+        let start_byte = chars[i].0;
+        let mut depth = 0usize;
+        let mut max_depth = 0usize;
+        let mut in_quotes = false;
+        let mut escaped = false;
+        let mut end_idx: Option<usize> = None;
+
+        let mut j = i;
+        while j < chars.len() {
+            let ch = chars[j].1;
+            if in_quotes {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_quotes = false;
+                }
+            } else {
+                match ch {
+                    '"' => in_quotes = true,
+                    '(' => {
+                        depth += 1;
+                        max_depth = max_depth.max(depth);
+                    }
+                    ')' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            end_idx = Some(j);
+                            break;
                         }
                     }
+                    _ => {}
                 }
-                idx += rel_end + 1;
-                continue;
+            }
+            j += 1;
+        }
+
+        if let Some(ej) = end_idx {
+            let end_byte = chars[ej].0 + chars[ej].1.len_utf8();
+            out.push((bounded[start_byte..end_byte].to_string(), max_depth));
+            i = ej + 1;
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn find_blocked_nested_verb(inner: &str) -> Option<String> {
+    for (sub, _) in extract_balanced_sexprs(inner) {
+        let trimmed = sub
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .unwrap_or("")
+            .trim();
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        if let Some(verb) = parts.next() {
+            if is_nexus_verb(verb) && !is_safe_nexus_command(verb) {
+                return Some(verb.to_string());
+            }
+            if let Some(rest) = parts.next() {
+                if let Some(nested) = find_blocked_nested_verb(rest) {
+                    return Some(nested);
+                }
             }
         }
-        idx += 1;
+    }
+    None
+}
+
+pub fn evaluate_nexus_l_expressions(text: &str) -> Vec<String> {
+    let mut results = Vec::new();
+
+    for (expr, max_depth) in extract_balanced_sexprs(text) {
+        if max_depth > MAX_NEXUS_DEPTH {
+            results.push(format!(
+                "[Nexus-L BLOCKED] Nesting depth {max_depth} exceeds max cap {MAX_NEXUS_DEPTH}"
+            ));
+            continue;
+        }
+        let inner = expr
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .unwrap_or("")
+            .trim();
+        let mut parts = inner.splitn(2, char::is_whitespace);
+        let Some(verb) = parts.next() else {
+            continue;
+        };
+        if !is_nexus_verb(verb) {
+            continue;
+        }
+        let raw_arg = parts.next().unwrap_or("").trim();
+        if let Some(blocked_child) = find_blocked_nested_verb(raw_arg) {
+            results.push(format!(
+                "[Nexus-L BLOCKED] Nested command '{blocked_child}' denied by 10 Laws allowlist"
+            ));
+            continue;
+        }
+        let arg = raw_arg
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(raw_arg)
+            .replace("\\\"", "\"");
+        if is_safe_nexus_command(verb) {
+            let res = match verb {
+                "SYS-STAT" => {
+                    "[Nexus-L SYS-STAT] Native Rust+C++20 Avatar Online (60 FPS wgpu, 0 MiB VRAM TTS/ONNX)".to_string()
+                }
+                "LOG" => format!("[Nexus-L LOG] {arg}"),
+                "CONTEXT-STATS" => format!("[Nexus-L CONTEXT-STATS] Bounded 32-turn window active ({arg})"),
+                "CONTEXT-LIST" => format!("[Nexus-L CONTEXT-LIST] Active read-only context scopes ({arg})"),
+                "MEMORY-SUMMARY" => format!("[Nexus-L MEMORY-SUMMARY] Read-only memory summary ({arg})"),
+                _ => format!("[Nexus-L {verb}] OK ({arg})"),
+            };
+            results.push(res);
+        } else {
+            results.push(format!(
+                "[Nexus-L BLOCKED] Command '{verb}' denied by 10 Laws allowlist"
+            ));
+        }
     }
     results
 }
@@ -1942,6 +2059,17 @@ mod tests {
         assert_eq!(notices.len(), 2);
         assert!(notices[0].contains("SYS-STAT"));
         assert!(notices[1].contains("BLOCKED"));
+    }
+
+    #[test]
+    fn nexus_l_balanced_parser_preserves_nested_parens_and_blocks_deep_or_nested_unsafe() {
+        let notices = evaluate_nexus_l_expressions(
+            r#"(LOG "keep (nested) \"quotes\"") (LOG (FILE-WRITE "sneaky")) ((((((((((SYS-STAT))))))))))"#,
+        );
+        assert_eq!(notices.len(), 3);
+        assert!(notices[0].contains("keep (nested) \"quotes\""));
+        assert!(notices[1].contains("BLOCKED") && notices[1].contains("FILE-WRITE"));
+        assert!(notices[2].contains("BLOCKED") && notices[2].contains("Nesting depth"));
     }
 
     #[test]

@@ -147,9 +147,17 @@ class MHCProjection(nn.Linear):
     Rectangular weight matrices (in_features != out_features) cannot satisfy row-sum == col-sum == 1
     and automatically bypass Sinkhorn-Knopp projection.
     """
-    def __init__(self, in_features: int, out_features: int, bias: bool = True, iterations: int = 20):
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        bias: bool = True,
+        iterations: int = 20,
+        use_exp: bool = True,
+    ):
         super().__init__(in_features, out_features, bias)
-        self.projector = SinkhornKnopp(iterations=iterations)
+        # NOV-01 v1.3.0: Smooth exponential Sinkhorn barrier avoids non-differentiable abs() cusp at 0
+        self.projector = SinkhornKnopp(iterations=iterations, use_exp=use_exp)
         self.mhc_enabled = True
         if in_features != out_features:
             logger.debug(

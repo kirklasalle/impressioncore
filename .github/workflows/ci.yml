@@ -48,9 +48,15 @@ jobs:
                 src/tests/core/test_workbench.py
                 src/tests/core/test_offering_presets.py
                 src/tests/core/test_golive_v121_hardening.py
+                src/tests/core/test_v130_cloud_and_rd.py
+                scripts/cloud_train_orchestrator.py
+                src/benchmarks/rd_v130_benchmarks.py
                 src/tests/core/test_safe_load.py
                 src/tests/core/test_part_a_audit_hardening.py
                 src/tests/core/test_golive_v121_hardening.py
+                src/tests/core/test_v130_cloud_and_rd.py
+                scripts/cloud_train_orchestrator.py
+                src/benchmarks/rd_v130_benchmarks.py
 
             - name: Ruff format check (strict ratchet)
               run: >
@@ -68,6 +74,9 @@ jobs:
                 src/tests/core/test_workbench.py
                 src/tests/core/test_offering_presets.py
                 src/tests/core/test_golive_v121_hardening.py
+                src/tests/core/test_v130_cloud_and_rd.py
+                scripts/cloud_train_orchestrator.py
+                src/benchmarks/rd_v130_benchmarks.py
 
             - name: Ruff legacy baseline (advisory)
               run: ruff check src/ agent0core/ --statistics || true

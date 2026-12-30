@@ -165,40 +165,56 @@ class VoiceprintEncoder:
                 self._session = None
 
     @staticmethod
-    def _mel_filterbank(n_fft: int, sample_rate: int, n_mels: int = 40) -> np.ndarray:
-        def _hz_to_mel(hz: float) -> float:
-            return 2595.0 * np.log10(1.0 + hz / 700.0)
+    def _mel_filterbank(
+        n_fft: int,
+        sample_rate: int,
+        n_mels: int = 80,
+        *,
+        f_min_hz: float = 20.0,
+    ) -> np.ndarray:
+        """Continuous-Mel Kaldi triangular filterbank (`1127 * ln(1 + f/700)`, zero dead low bins)."""
+        def _hz_to_mel(hz: np.ndarray | float) -> np.ndarray | float:
+            return 1127.0 * np.log(1.0 + np.asarray(hz, dtype=np.float32) / 700.0)
 
-        def _mel_to_hz(mel: float) -> float:
-            return 700.0 * (10.0 ** (mel / 2595.0) - 1.0)
-
-        mel_pts = np.linspace(_hz_to_mel(80.0), _hz_to_mel(sample_rate / 2.0), n_mels + 2)
-        hz_pts = np.array([_mel_to_hz(m) for m in mel_pts])
-        bins = np.floor((n_fft + 1) * hz_pts / float(sample_rate)).astype(int)
+        mel_pts = np.linspace(float(_hz_to_mel(f_min_hz)), float(_hz_to_mel(sample_rate / 2.0)), n_mels + 2)
+        fft_freqs = np.arange(n_fft // 2 + 1, dtype=np.float32) * (float(sample_rate) / float(n_fft))
+        fft_mels = _hz_to_mel(fft_freqs)
         fb = np.zeros((n_mels, n_fft // 2 + 1), dtype=np.float32)
-        for m in range(1, n_mels + 1):
-            f_left, f_center, f_right = bins[m - 1], bins[m], bins[m + 1]
-            if f_center > f_left:
-                fb[m - 1, f_left:f_center] = (np.arange(f_left, f_center) - f_left) / float(f_center - f_left)
-            if f_right > f_center:
-                fb[m - 1, f_center:f_right] = (f_right - np.arange(f_center, f_right)) / float(f_right - f_center)
+        for m in range(n_mels):
+            left, center, right = float(mel_pts[m]), float(mel_pts[m + 1]), float(mel_pts[m + 2])
+            up = (fft_mels - left) / max(center - left, 1e-6)
+            down = (right - fft_mels) / max(right - center, 1e-6)
+            fb[m] = np.maximum(0.0, np.minimum(up, down))
         return fb
 
+    @staticmethod
+    def _povey_window(win: int) -> np.ndarray:
+        """Kaldi Povey window: Hann^0.85 (matches WeSpeaker & native Rust media-onnx)."""
+        hann = 0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(win, dtype=np.float32) / float(max(win - 1, 1)))
+        return np.power(np.maximum(hann, 0.0), 0.85).astype(np.float32)
+
     def _compute_fbank_and_mfcc(
-        self, audio_f32: np.ndarray, sample_rate: int, *, n_mels: int = 40
+        self, audio_f32: np.ndarray, sample_rate: int, *, n_mels: int = 80
     ) -> tuple[np.ndarray, np.ndarray]:
         n_fft = 512
         hop = 160
         win = 400
-        if audio_f32.size < win:
-            audio_f32 = np.pad(audio_f32, (0, win - audio_f32.size))
+        # Kaldi int16-scale signal preserves full dynamic range above FLT_EPSILON floor
+        sig = np.asarray(audio_f32, dtype=np.float32) * 32768.0
+        if sig.size < win:
+            sig = np.pad(sig, (0, win - sig.size))
 
-        num_frames = 1 + (audio_f32.size - win) // hop
+        num_frames = 1 + (sig.size - win) // hop
         idx = np.arange(win)[None, :] + hop * np.arange(num_frames)[:, None]
-        frames = audio_f32[idx] * np.hanning(win)[None, :]
-        power = (np.abs(np.fft.rfft(frames, n=n_fft, axis=1)) ** 2) / float(n_fft)
-        fb = self._mel_filterbank(n_fft, sample_rate, n_mels=n_mels)
-        log_mel = np.log(np.maximum(power @ fb.T, 1e-8))
+        frames = sig[idx].copy()
+        frames -= np.mean(frames, axis=1, keepdims=True)
+        pre = np.empty_like(frames, dtype=np.float32)
+        pre[:, 0] = frames[:, 0] * 0.03
+        pre[:, 1:] = frames[:, 1:] - 0.97 * frames[:, :-1]
+        windowed = pre * self._povey_window(win)[None, :]
+        power = np.abs(np.fft.rfft(windowed, n=n_fft, axis=1)) ** 2
+        fb = self._mel_filterbank(n_fft, sample_rate, n_mels=n_mels, f_min_hz=20.0)
+        log_mel = np.log(np.maximum(power @ fb.T, 1.1920929e-7))
         # Omit C0 (overall log energy) so speaker spectral shape & formants (C1..C32) dominate
         mfcc = dct(log_mel, type=2, axis=1, norm="ortho")[:, 1:33]
         return log_mel, mfcc

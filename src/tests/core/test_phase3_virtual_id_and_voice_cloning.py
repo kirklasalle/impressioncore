@@ -111,8 +111,19 @@ def test_biometric_encoders_face_and_voice():
 
     voice_enc = VoiceprintEncoder()
     t = np.arange(16000, dtype=np.float32) / 16000.0
-    pcm_self = ((0.5 * np.sin(2.0 * np.pi * 165.0 * t) + 0.25 * np.sin(2.0 * np.pi * 330.0 * t)) * 18000).astype(np.int16)
-    pcm_other = ((0.5 * np.sin(2.0 * np.pi * 620.0 * t) + 0.25 * np.sin(2.0 * np.pi * 1240.0 * t)) * 18000).astype(np.int16)
+    # Modulated formant speech-like signals (stationary unmodulated tones cancel under Kaldi CMVN)
+    pcm_self = (
+        (0.5 * np.sin(2.0 * np.pi * (120.0 + 25.0 * np.sin(2.0 * np.pi * 3.0 * t)) * t)
+         + 0.3 * np.sin(2.0 * np.pi * (500.0 + 120.0 * np.sin(2.0 * np.pi * 5.0 * t)) * t))
+        * (0.5 + 0.5 * np.sin(2.0 * np.pi * 4.0 * t))
+        * 18000.0
+    ).astype(np.int16)
+    pcm_other = (
+        (0.5 * np.sin(2.0 * np.pi * (240.0 + 40.0 * np.sin(2.0 * np.pi * 6.0 * t)) * t)
+         + 0.3 * np.sin(2.0 * np.pi * (1400.0 + 300.0 * np.sin(2.0 * np.pi * 2.0 * t)) * t))
+        * (0.5 + 0.5 * np.sin(2.0 * np.pi * 7.0 * t))
+        * 18000.0
+    ).astype(np.int16)
 
     vp_self = voice_enc.encode_pcm16(pcm_self.tobytes())
     vp_other = voice_enc.encode_pcm16(pcm_other.tobytes())

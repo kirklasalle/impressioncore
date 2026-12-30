@@ -3,6 +3,21 @@
 All notable changes to the ImpressionCore project are documented in this file.
 
 
+## [Unreleased] - 1.3.0-dev
+
+### Colab & GCP Spot L4 Cloud Training Suite + Continuing R&D (`NOV-01` – `NOV-05`)
+
+- **Unified Colab & GCP Spot L4 (`g2-standard-8`) Training Suite (`scripts/cloud_train_orchestrator.py`, `notebooks/cloud/`):**
+  - Added shared cloud trainer CLI supporting automatic silicon capability gating (`sm_89` L4 `bf16` + FA2, `sm_75` T4 `fp16`, `sm_61` GTX 1050 Ti `fp32`), safe non-shell-interpolated `gcloud` Spot L4 VM launch/resume plans (`--provisioning-model=SPOT`, `--max-run-duration`), and preemptible `SIGTERM`-safe native B1/B2/B3 training with atomic `weights_only=True` checkpoint resume + SHA-256 provenance + `TurboQuant 3.5-bit` held-out evaluation.
+  - Added 3 turnkey nbformat v4 Google Colab notebooks (`colab_qwen3_1_7b_lora_l4.ipynb`, `colab_piper_vits_voice_l4.ipynb`, `colab_b_series_training_l4.ipynb`) and `notebooks/cloud/README.md`.
+- **`NOV-01` – `NOV-05` R&D Upgrades & Empirical Benchmark Suite (`src/models/layers/mhc.py`, `src/vision/biometric_encoders.py`, `native/impression-avatar/crates/{media-onnx,duplex-engine}/`, `src/benchmarks/rd_v130_benchmarks.py`):**
+  - `NOV-01`: Upgraded `MHCProjection` to smooth exponential `SinkhornKnopp(use_exp=True)` (`1.2e-7` FP32 doubly-stochastic error, `spectral_norm=1.0`, **29% lower gradient-norm std** in 4-stream B3 ablation).
+  - `NOV-02`: Added physical byte ratio, inner-product bias, cache hit timing, zero-vector exactness (`0.0` max err), and end-to-end B3 logit fidelity (`0.999995` cosine @ `4.571x` KV compression) benchmark harness.
+  - `NOV-03` & `NOV-05`: Replaced flat `find(')')` parsing in Rust `duplex-engine` with a balanced recursive Nexus-L S-expression parser (quote/escape preservation, depth cap `<= 8`, byte cap `<= 4096`, nested allowlist validation, read-only handlers) and rebuilt `bin/impression-avatar.exe`.
+  - `NOV-04`: Aligned WeSpeaker 80-mel preprocessing across **both** Python `VoiceprintEncoder` and Rust `media-onnx` to true continuous-Mel Kaldi fbank (`20 Hz` floor, `1127 * ln(1 + f/700)`, `int16` scale, per-frame DC removal, `0.97` pre-emphasis, Povey `Hann^0.85` window, CMVN; same-speaker `0.8942` vs impostor `0.7391`) + Virtual ID Ed25519/MFA/Law-6 audit harness.
+- **Verification:** **31/31 passed** across `test_v130_cloud_and_rd.py` + Phase 3/4/Go-Live suites (including nbformat v4 + `ast.parse` on all 3 notebooks), CI strict `ruff check` & `ruff format --check` **0 errors**, `root_script_guard` **Structure OK**, Rust **18/18** unit tests + `cargo clippy --workspace --all-targets -- -D warnings` **0 warnings**, and live `rd_v130_benchmarks.py --with-native-probe` **passed (`RC=0`)**.
+
+
 ## [1.2.1] - 2026-12-30
 
 ### Full Go-Live Production Hardening (Security, Native C++20/Rust, B3/TurboQuant & CI/Governance)

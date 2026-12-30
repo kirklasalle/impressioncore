@@ -733,35 +733,33 @@ fn fft_radix2_512(re: &mut [f32; 512], im: &mut [f32; 512]) {
 }
 
 fn build_mel_filterbank_80(sample_rate: usize) -> Vec<[f32; 257]> {
-    let hz_to_mel = |hz: f32| 2595.0 * (1.0 + hz / 700.0).log10();
-    let mel_to_hz = |mel: f32| 700.0 * (10.0f32.powf(mel / 2595.0) - 1.0);
+    // Continuous-Mel Kaldi triangular filterbank (1127 * ln(1 + hz/700), 20 Hz floor)
+    let hz_to_mel = |hz: f32| 1127.0 * (1.0 + hz / 700.0).ln();
 
     let n_mels = 80usize;
     let n_fft = 512usize;
-    let mel_min = hz_to_mel(80.0);
+    let mel_min = hz_to_mel(20.0);
     let mel_max = hz_to_mel((sample_rate as f32) * 0.5);
 
-    let mut bins = vec![0usize; n_mels + 2];
-    for (idx, bin_out) in bins.iter_mut().enumerate() {
+    let mut mel_pts = vec![0.0f32; n_mels + 2];
+    for (idx, pt) in mel_pts.iter_mut().enumerate() {
         let frac = (idx as f32) / ((n_mels + 1) as f32);
-        let hz = mel_to_hz(mel_min + frac * (mel_max - mel_min));
-        *bin_out = (((n_fft + 1) as f32) * hz / (sample_rate as f32)).floor() as usize;
+        *pt = mel_min + frac * (mel_max - mel_min);
     }
 
     let mut fb = vec![[0.0f32; 257]; n_mels];
-    for m in 1..=n_mels {
-        let left = bins[m - 1];
-        let center = bins[m];
-        let right = bins[m + 1];
-        if center > left {
-            for (k, slot) in fb[m - 1].iter_mut().enumerate().take(center.min(257)).skip(left) {
-                *slot = ((k - left) as f32) / ((center - left) as f32);
-            }
-        }
-        if right > center {
-            for (k, slot) in fb[m - 1].iter_mut().enumerate().take(right.min(257)).skip(center) {
-                *slot = ((right - k) as f32) / ((right - center) as f32);
-            }
+    for m in 0..n_mels {
+        let left = mel_pts[m];
+        let center = mel_pts[m + 1];
+        let right = mel_pts[m + 2];
+        let up_den = (center - left).max(1e-6);
+        let down_den = (right - center).max(1e-6);
+        for (k, slot) in fb[m].iter_mut().enumerate() {
+            let freq = (k as f32) * (sample_rate as f32) / (n_fft as f32);
+            let mel = hz_to_mel(freq);
+            let up = (mel - left) / up_den;
+            let down = (right - mel) / down_den;
+            *slot = up.min(down).max(0.0);
         }
     }
     fb
@@ -922,35 +920,39 @@ impl NativeBiometricEngine {
             return Err("Audio clip too short (<25 ms @ 16 kHz)".to_string());
         }
 
-        let mean_dc = pcm16_16khz.iter().map(|&s| (s as f32) / 32768.0).sum::<f32>()
-            / (pcm16_16khz.len() as f32);
-        let samples: Vec<f32> = pcm16_16khz
-            .iter()
-            .map(|&s| ((s as f32) / 32768.0) - mean_dc)
-            .collect();
+        // Kaldi int16-scale signal with per-frame DC removal, 0.97 pre-emphasis, and Povey window
+        let raw_samples: Vec<f32> = pcm16_16khz.iter().map(|&s| s as f32).collect();
 
         let win = 400usize;
         let hop = 160usize;
-        let num_frames = 1 + (samples.len() - win) / hop;
+        let num_frames = 1 + (raw_samples.len() - win) / hop;
         let mut fbank = vec![0.0f32; num_frames * 80];
 
         let mut window = [0.0f32; 400];
         for (i, w) in window.iter_mut().enumerate() {
-            *w = 0.5 - 0.5 * (2.0 * PI * (i as f32) / ((win - 1) as f32)).cos();
+            let hann = 0.5 - 0.5 * (2.0 * PI * (i as f32) / ((win - 1) as f32)).cos();
+            *w = hann.max(0.0).powf(0.85);
         }
 
         for frame_idx in 0..num_frames {
             let start = frame_idx * hop;
+            let frame_slice = &raw_samples[start..start + win];
+            let frame_mean = frame_slice.iter().sum::<f32>() / (win as f32);
+
             let mut re = [0.0f32; 512];
             let mut im = [0.0f32; 512];
-            for i in 0..win {
-                re[i] = samples[start + i] * window[i];
+            let mut prev = frame_slice[0] - frame_mean;
+            re[0] = prev * 0.03 * window[0];
+            for i in 1..win {
+                let cur = frame_slice[i] - frame_mean;
+                re[i] = (cur - 0.97 * prev) * window[i];
+                prev = cur;
             }
             fft_radix2_512(&mut re, &mut im);
 
             let mut power = [0.0f32; 257];
             for k in 0..=256 {
-                power[k] = (re[k] * re[k] + im[k] * im[k]) / 512.0;
+                power[k] = re[k] * re[k] + im[k] * im[k];
             }
 
             for m in 0..80 {
@@ -958,7 +960,7 @@ impl NativeBiometricEngine {
                 for k in 0..257 {
                     energy += power[k] * self.mel_fb_16k[m][k];
                 }
-                fbank[frame_idx * 80 + m] = energy.max(1e-8).ln();
+                fbank[frame_idx * 80 + m] = energy.max(1.192_092_9e-7).ln();
             }
         }
 
