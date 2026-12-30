@@ -1,832 +1,315 @@
-//! ImpressionCore 60 FPS FP32 `wgpu` Dual-Avatar Renderer (GTX 1050 Ti Pascal `sm_61` Optimized)
-//! - Mode A (`Twin3DVrm`): Binary `.glb` / `.vrm` glTF 2.0 mesh loader + procedural 52-Blendshape
-//!   & `TrueGaze` articulated 3D Digital Twin (head, shoulders, VOR eyeballs/irises, eyelids, jaw, brows).
-//! - Mode B (`PhotorealUvLikeness`): Real-time 52-blendshape / Candide-deformed 3D facial relief mesh
-//!   mapped with a live multi-angle RGBA8 UV Likeness Texture (`0 MiB` diffusion VRAM).
-//! - Premultiplied-alpha WGSL output supporting both Desktop Studio and DWM Transparent Overlay modes.
+//! ImpressionCore 60 FPS Cinema PBR `wgpu` Dual-Avatar Renderer (GTX 1050 Ti Pascal `sm_61`)
+//! - Mode A (`Twin3DVrm`): OpenAvatarStudio CC0 163-Bone + 60-FACS Skeletal Human PBR+SSS
+//!   (scanned skin, two-layer refracted eyes + wet cornea catchlights, teeth, tongue, brows,
+//!   lashes, hair, shirt) + multi-primitive textured 52-ARKit `.glb` / `.vrm` importer.
+//! - Mode B (`PhotorealUvLikeness`): 60+ FPS Multi-Expression Photoreal Studio Personas
+//!   (`Marcus`, `KristaNexus` 12-state bank, `Elena`) + 1-click Live Kinect/UVC Official Virtual ID!
+//! - Supports both Desktop Studio backdrop and `F11` Premultiplied-Alpha DWM Transparent Overlay.
 
+pub mod cc0_rig;
+pub mod gltf_pbr;
+pub mod photoreal_persona;
+pub mod types;
+
+use std::collections::HashMap;
 use std::f32::consts::PI;
-use std::fs;
 use std::path::Path;
+use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
 use impression_avatar_core::{
     ArkIt52Weights, AvatarRenderMode, GazeKinematicsStep, WindowDisplayMode,
 };
-use serde_json::Value;
 use wgpu::util::DeviceExt;
 
+pub use cc0_rig::{discover_cc0_human_dir, Cc0HumanRig};
+pub use gltf_pbr::{discover_glb_files, load_gltf_avatar_from_path, ImportedGltfAvatar};
+pub use photoreal_persona::{
+    discover_studio_personas, PersonaEntry, PhotorealFrameDrive, PhotorealPersonaRig,
+};
+pub use types::{
+    AlphaMode, CameraOrbit, Cc0CharacterConfig, Cc0EyeColor, Cc0HairStyle, Cc0SkinStyle, Mat4,
+    MaterialKind, PbrScene, PbrSubMesh, PbrVertex, TextureAsset, Vec3,
+};
+
+pub fn save_rgba_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+    let img = image::RgbaImage::from_raw(width, height, rgba.to_vec())
+        .ok_or_else(|| "Invalid RGBA buffer dimensions for PNG export".to_string())?;
+    img.save(path)
+        .map_err(|e| format!("Failed saving PNG '{}': {e}", path.display()))
+}
+
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
-const LIKENESS_TEX_SIZE: u32 = 256;
+const PBR_WGSL: &str = include_str!("pbr_shader.wgsl");
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub struct AvatarVertex {
-    pub position: [f32; 3],
-    pub normal: [f32; 3],
-    pub uv: [f32; 2],
-    pub color: [f32; 4],
-}
-
-impl AvatarVertex {
-    const ATTRIBS: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
-        0 => Float32x3,
-        1 => Float32x3,
-        2 => Float32x2,
-        3 => Float32x4,
-    ];
-
-    pub fn layout() -> wgpu::VertexBufferLayout<'static> {
-        wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<AvatarVertex>() as wgpu::BufferAddress,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &Self::ATTRIBS,
-        }
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-struct SceneUniforms {
+struct GlobalUniforms {
     view_proj: [[f32; 4]; 4],
-    head_model: [[f32; 4]; 4],
-    params: [f32; 4], // [use_texture (0/1), speaking (0/1), jaw_open, blink]
+    cam_pos: [f32; 4],
+    key_dir_int: [f32; 4],
+    key_color: [f32; 4],
+    rim_dir_int: [f32; 4],
+    rim_color: [f32; 4],
+    bg_color: [f32; 4],
+    eye_left: [f32; 4],
+    eye_right: [f32; 4],
 }
 
-const WGSL_SHADER: &str = r#"
-struct SceneUniforms {
-    view_proj: mat4x4<f32>,
-    head_model: mat4x4<f32>,
-    params: vec4<f32>,
-};
-
-@group(0) @binding(0) var<uniform> u_scene: SceneUniforms;
-@group(0) @binding(1) var u_likeness_tex: texture_2d<f32>;
-@group(0) @binding(2) var u_likeness_sampler: sampler;
-
-struct VsIn {
-    @location(0) position: vec3<f32>,
-    @location(1) normal: vec3<f32>,
-    @location(2) uv: vec2<f32>,
-    @location(3) color: vec4<f32>,
-};
-
-struct VsOut {
-    @builtin(position) clip_pos: vec4<f32>,
-    @location(0) world_normal: vec3<f32>,
-    @location(1) uv: vec2<f32>,
-    @location(2) color: vec4<f32>,
-    @location(3) world_pos: vec3<f32>,
-};
-
-@vertex
-fn vs_main(in: VsIn) -> VsOut {
-    var out: VsOut;
-    let world = u_scene.head_model * vec4<f32>(in.position, 1.0);
-    out.clip_pos = u_scene.view_proj * world;
-    out.world_pos = world.xyz;
-    out.world_normal = normalize((u_scene.head_model * vec4<f32>(in.normal, 0.0)).xyz);
-    out.uv = in.uv;
-    out.color = in.color;
-    return out;
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct MaterialUniforms {
+    base_color: [f32; 4],
+    params: [f32; 4],
 }
 
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let n = normalize(in.world_normal);
-    let key_dir = normalize(vec3<f32>(0.38, 0.52, 0.76));
-    let fill_dir = normalize(vec3<f32>(-0.55, 0.18, 0.65));
-    let view_dir = normalize(vec3<f32>(0.0, 0.05, 1.0));
-
-    let key = max(dot(n, key_dir), 0.0);
-    let fill = max(dot(n, fill_dir), 0.0) * 0.35;
-    let rim = pow(1.0 - max(dot(n, view_dir), 0.0), 3.0) * 0.28;
-
-    var base_rgba = in.color;
-    if (u_scene.params.x > 0.5) {
-        let tex = textureSample(u_likeness_tex, u_likeness_sampler, in.uv);
-        base_rgba = vec4<f32>(tex.rgb * in.color.rgb, tex.a * in.color.a);
-    }
-
-    // Crisp studio lighting (strictly cyan/emerald rim — zero purple/violet)
-    let rim_tint = select(vec3<f32>(0.02, 0.71, 0.83), vec3<f32>(0.06, 0.73, 0.51), u_scene.params.y > 0.5);
-    let lit = base_rgba.rgb * (0.34 + 0.68 * key + fill) + rim_tint * rim;
-    let alpha = clamp(base_rgba.a, 0.0, 1.0);
-    return vec4<f32>(lit * alpha, alpha);
-}
-"#;
-
-// ============================================================================
-// MINIMAL 4x4 MATRIX HELPERS (FP32, RIGHT-HANDED, WGPU [0, 1] Z)
-// ============================================================================
-
-fn mat4_identity() -> [[f32; 4]; 4] {
-    [
-        [1.0, 0.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0, 0.0],
-        [0.0, 0.0, 1.0, 0.0],
-        [0.0, 0.0, 0.0, 1.0],
-    ]
+struct CachedGpuTexture {
+    _tex: wgpu::Texture,
+    view: wgpu::TextureView,
 }
 
-fn mat4_mul(a: [[f32; 4]; 4], b: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
-    let mut out = [[0.0f32; 4]; 4];
-    for c in 0..4 {
-        for r in 0..4 {
-            out[c][r] =
-                a[0][r] * b[c][0] + a[1][r] * b[c][1] + a[2][r] * b[c][2] + a[3][r] * b[c][3];
+struct SubMeshDrawCall {
+    vb: wgpu::Buffer,
+    ib: wgpu::Buffer,
+    _mat_buf: wgpu::Buffer,
+    index_count: u32,
+    mat_bg: wgpu::BindGroup,
+    alpha_mode: AlphaMode,
+    double_sided: bool,
+}
+
+pub struct DualAvatarWgpuRenderer {
+    backdrop_pipeline: wgpu::RenderPipeline,
+    opaque_single_pipeline: wgpu::RenderPipeline,
+    opaque_double_pipeline: wgpu::RenderPipeline,
+    blend_single_pipeline: wgpu::RenderPipeline,
+    blend_double_pipeline: wgpu::RenderPipeline,
+    global_buf: wgpu::Buffer,
+    global_bg: wgpu::BindGroup,
+    _hdri_tex: CachedGpuTexture,
+    _brdf_tex: CachedGpuTexture,
+    _hdri_sampler: wgpu::Sampler,
+    mat_bgl: wgpu::BindGroupLayout,
+    mat_sampler: wgpu::Sampler,
+    white_srgb: CachedGpuTexture,
+    flat_normal: CachedGpuTexture,
+    tex_cache: HashMap<u64, CachedGpuTexture>,
+    persona_gpu_tex: Option<(u32, u32, wgpu::Texture, wgpu::TextureView)>,
+    _depth_tex: wgpu::Texture,
+    depth_view: wgpu::TextureView,
+    depth_size: (u32, u32),
+    surface_is_srgb: bool,
+    boot_instant: Instant,
+    pub cc0_rig: Option<Cc0HumanRig>,
+    pub cc0_config: Cc0CharacterConfig,
+    pub camera_orbit: CameraOrbit,
+    custom_gltf: Option<ImportedGltfAvatar>,
+    pub personas: Vec<PersonaEntry>,
+    pub active_persona_idx: Option<usize>,
+    pub active_persona_rig: PhotorealPersonaRig,
+}
+
+fn generate_studio_hdri_rgba8(w: u32, h: u32) -> Vec<u8> {
+    let mut out = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        let v = (y as f32 + 0.5) / (h as f32);
+        let theta = (0.5 - v) * PI;
+        let dir_y = theta.sin();
+        let cos_t = theta.cos();
+        for x in 0..w {
+            let u = (x as f32 + 0.5) / (w as f32);
+            let phi = (u - 0.5) * 2.0 * PI;
+            let dir = Vec3::new(phi.sin() * cos_t, dir_y, phi.cos() * cos_t).normalize();
+
+            // Warm key softbox + cool cyan-slate fill + ground bounce (strictly zero purple/violet)
+            let sky_t = (dir.y * 0.5 + 0.5).clamp(0.0, 1.0);
+            let mut r = 0.08 + 0.22 * sky_t;
+            let mut g = 0.10 + 0.25 * sky_t;
+            let mut b = 0.13 + 0.29 * sky_t;
+
+            let key_box = dir.dot(Vec3::new(0.45, 0.42, 0.78).normalize()).max(0.0).powf(7.0);
+            let fill_box = dir.dot(Vec3::new(-0.62, 0.24, 0.74).normalize()).max(0.0).powf(5.0);
+            r += key_box * 0.85 + fill_box * 0.22;
+            g += key_box * 0.80 + fill_box * 0.28;
+            b += key_box * 0.74 + fill_box * 0.34;
+
+            let idx = ((y * w + x) * 4) as usize;
+            out[idx] = (r.clamp(0.0, 1.0) * 255.0) as u8;
+            out[idx + 1] = (g.clamp(0.0, 1.0) * 255.0) as u8;
+            out[idx + 2] = (b.clamp(0.0, 1.0) * 255.0) as u8;
+            out[idx + 3] = 255;
         }
     }
     out
 }
 
-fn mat4_perspective_wgpu(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> [[f32; 4]; 4] {
-    let f = 1.0 / (0.5 * fov_y_rad).tan();
-    let nf = 1.0 / (near - far);
-    [
-        [f / aspect.max(0.1), 0.0, 0.0, 0.0],
-        [0.0, f, 0.0, 0.0],
-        [0.0, 0.0, far * nf, -1.0],
-        [0.0, 0.0, near * far * nf, 0.0],
-    ]
-}
-
-fn mat4_translation(tx: f32, ty: f32, tz: f32) -> [[f32; 4]; 4] {
-    [
-        [1.0, 0.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0, 0.0],
-        [0.0, 0.0, 1.0, 0.0],
-        [tx, ty, tz, 1.0],
-    ]
-}
-
-fn mat4_euler_yxz(yaw_rad: f32, pitch_rad: f32, roll_rad: f32) -> [[f32; 4]; 4] {
-    let (sy, cy) = yaw_rad.sin_cos();
-    let (sp, cp) = pitch_rad.sin_cos();
-    let (sr, cr) = roll_rad.sin_cos();
-
-    let ry = [
-        [cy, 0.0, -sy, 0.0],
-        [0.0, 1.0, 0.0, 0.0],
-        [sy, 0.0, cy, 0.0],
-        [0.0, 0.0, 0.0, 1.0],
-    ];
-    let rx = [
-        [1.0, 0.0, 0.0, 0.0],
-        [0.0, cp, sp, 0.0],
-        [0.0, -sp, cp, 0.0],
-        [0.0, 0.0, 0.0, 1.0],
-    ];
-    let rz = [
-        [cr, sr, 0.0, 0.0],
-        [-sr, cr, 0.0, 0.0],
-        [0.0, 0.0, 1.0, 0.0],
-        [0.0, 0.0, 0.0, 1.0],
-    ];
-    mat4_mul(ry, mat4_mul(rx, rz))
-}
-
-// ============================================================================
-// BINARY `.glb` / `.vrm` MESH LOADER (glTF 2.0 Standard)
-// ============================================================================
-
-#[derive(Clone, Debug)]
-pub struct LoadedGlbMesh {
-    pub name: String,
-    pub vertices: Vec<AvatarVertex>,
-    pub indices: Vec<u32>,
-}
-
-fn read_accessor_bytes<'a>(json: &Value, bin: &'a [u8], accessor_idx: usize) -> Option<(&'a [u8], usize, u64)> {
-    let acc = json.get("accessors")?.get(accessor_idx)?;
-    let bv_idx = acc.get("bufferView")?.as_u64()? as usize;
-    let count = acc.get("count")?.as_u64()? as usize;
-    let comp_type = acc.get("componentType")?.as_u64()?;
-    let acc_offset = acc.get("byteOffset").and_then(Value::as_u64).unwrap_or(0) as usize;
-
-    let bv = json.get("bufferViews")?.get(bv_idx)?;
-    let bv_offset = bv.get("byteOffset").and_then(Value::as_u64).unwrap_or(0) as usize;
-    let bv_len = bv.get("byteLength")?.as_u64()? as usize;
-
-    let start = bv_offset.checked_add(acc_offset)?;
-    let end = bv_offset.checked_add(bv_len)?;
-    if end > bin.len() || start >= end {
-        return None;
-    }
-    Some((&bin[start..end], count, comp_type))
-}
-
-pub fn load_glb_or_vrm_file(path: &Path) -> Result<LoadedGlbMesh, String> {
-    let raw = fs::read(path).map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
-    if raw.len() < 20 || &raw[0..4] != b"glTF" {
-        return Err("Not a valid binary glTF 2.0 (.glb/.vrm) header".to_string());
-    }
-    let version = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
-    if version != 2 {
-        return Err(format!("Unsupported glTF version {version}"));
-    }
-
-    let mut offset = 12usize;
-    let mut json_slice: Option<&[u8]> = None;
-    let mut bin_slice: Option<&[u8]> = None;
-
-    while offset + 8 <= raw.len() {
-        let chunk_len = u32::from_le_bytes([
-            raw[offset],
-            raw[offset + 1],
-            raw[offset + 2],
-            raw[offset + 3],
-        ]) as usize;
-        let chunk_type = &raw[offset + 4..offset + 8];
-        let data_start = offset + 8;
-        let data_end = data_start.saturating_add(chunk_len);
-        if data_end > raw.len() {
-            break;
-        }
-        if chunk_type == b"JSON" {
-            json_slice = Some(&raw[data_start..data_end]);
-        } else if chunk_type == b"BIN\0" {
-            bin_slice = Some(&raw[data_start..data_end]);
-        }
-        offset = data_end;
-    }
-
-    let json_bytes = json_slice.ok_or_else(|| "GLB missing JSON chunk".to_string())?;
-    let bin_bytes = bin_slice.ok_or_else(|| "GLB missing BIN chunk".to_string())?;
-    let doc: Value =
-        serde_json::from_slice(json_bytes).map_err(|e| format!("Invalid GLB JSON: {e}"))?;
-
-    let meshes = doc
-        .get("meshes")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "GLB contains no meshes".to_string())?;
-
-    let mut all_verts: Vec<AvatarVertex> = Vec::new();
-    let mut all_indices: Vec<u32> = Vec::new();
-
-    for mesh in meshes {
-        let Some(prims) = mesh.get("primitives").and_then(Value::as_array) else {
-            continue;
-        };
-        for prim in prims {
-            let Some(attrs) = prim.get("attributes") else {
-                continue;
-            };
-            let Some(pos_idx) = attrs.get("POSITION").and_then(Value::as_u64) else {
-                continue;
-            };
-            let Some((pos_bytes, v_count, 5126)) =
-                read_accessor_bytes(&doc, bin_bytes, pos_idx as usize)
-            else {
-                continue;
-            };
-            if pos_bytes.len() < v_count * 12 {
-                continue;
-            }
-
-            let norm_data = attrs
-                .get("NORMAL")
-                .and_then(Value::as_u64)
-                .and_then(|ni| read_accessor_bytes(&doc, bin_bytes, ni as usize));
-
-            let base_vertex = all_verts.len() as u32;
-            for i in 0..v_count {
-                let p_off = i * 12;
-                let px = f32::from_le_bytes(pos_bytes[p_off..p_off + 4].try_into().unwrap());
-                let py = f32::from_le_bytes(pos_bytes[p_off + 4..p_off + 8].try_into().unwrap());
-                let pz = f32::from_le_bytes(pos_bytes[p_off + 8..p_off + 12].try_into().unwrap());
-
-                let normal = if let Some((nb, nc, 5126)) = norm_data {
-                    if i < nc && nb.len() >= (i + 1) * 12 {
-                        let no = i * 12;
-                        [
-                            f32::from_le_bytes(nb[no..no + 4].try_into().unwrap()),
-                            f32::from_le_bytes(nb[no + 4..no + 8].try_into().unwrap()),
-                            f32::from_le_bytes(nb[no + 8..no + 12].try_into().unwrap()),
-                        ]
-                    } else {
-                        [0.0, 0.0, 1.0]
-                    }
-                } else {
-                    [0.0, 0.0, 1.0]
-                };
-
-                all_verts.push(AvatarVertex {
-                    position: [px, py, pz],
-                    normal,
-                    uv: [0.5, 0.5],
-                    color: [0.84, 0.90, 0.96, 1.0],
-                });
-            }
-
-            if let Some(idx_acc) = prim.get("indices").and_then(Value::as_u64) {
-                if let Some((ib, ic, comp)) = read_accessor_bytes(&doc, bin_bytes, idx_acc as usize)
-                {
-                    match comp {
-                        5123 if ib.len() >= ic * 2 => {
-                            for k in 0..ic {
-                                let v = u16::from_le_bytes([ib[k * 2], ib[k * 2 + 1]]) as u32;
-                                all_indices.push(base_vertex + v);
-                            }
-                        }
-                        5125 if ib.len() >= ic * 4 => {
-                            for k in 0..ic {
-                                let o = k * 4;
-                                let v = u32::from_le_bytes(ib[o..o + 4].try_into().unwrap());
-                                all_indices.push(base_vertex + v);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            } else {
-                for k in 0..(v_count as u32) {
-                    all_indices.push(base_vertex + k);
-                }
-            }
+fn generate_brdf_lut_rgba8(size: u32) -> Vec<u8> {
+    let mut out = vec![0u8; (size * size * 4) as usize];
+    for y in 0..size {
+        let rough = ((y as f32 + 0.5) / (size as f32)).clamp(0.02, 1.0);
+        for x in 0..size {
+            let ndotv = ((x as f32 + 0.5) / (size as f32)).clamp(0.02, 1.0);
+            // Karis analytical split-sum BRDF approximation
+            let c0 = [-1.0f32, -0.0275, -0.572, 0.022];
+            let c1 = [1.0f32, 0.0425, 1.04, -0.04];
+            let r = [
+                rough * c0[0] + c1[0],
+                rough * c0[1] + c1[1],
+                rough * c0[2] + c1[2],
+                rough * c0[3] + c1[3],
+            ];
+            let a004 = (r[0] * r[0]).min((-9.28 * ndotv).exp2()) * r[0] + r[1];
+            let scale = (-1.04 * a004 + r[2]).clamp(0.0, 1.0);
+            let bias = (1.04 * a004 + r[3]).clamp(0.0, 1.0);
+            let idx = ((y * size + x) * 4) as usize;
+            out[idx] = (scale * 255.0) as u8;
+            out[idx + 1] = (bias * 255.0) as u8;
+            out[idx + 2] = 0;
+            out[idx + 3] = 255;
         }
     }
-
-    if all_verts.is_empty() || all_indices.len() < 3 {
-        return Err("No triangle geometry found in .glb/.vrm".to_string());
-    }
-
-    // Auto-center and normalize bounding sphere so any VRM full-body or head bust frames cleanly
-    let mut min_v = [f32::MAX; 3];
-    let mut max_v = [f32::MIN; 3];
-    for v in &all_verts {
-        for axis in 0..3 {
-            min_v[axis] = min_v[axis].min(v.position[axis]);
-            max_v[axis] = max_v[axis].max(v.position[axis]);
-        }
-    }
-    let extent = (max_v[1] - min_v[1])
-        .max(max_v[0] - min_v[0])
-        .max(max_v[2] - min_v[2])
-        .max(1e-4);
-    // Focus upper head/bust if full-body humanoid (>1.3m tall and width < height * 0.8)
-    let is_humanoid_tall = (max_v[1] - min_v[1]) > 1.2;
-    let center_y = if is_humanoid_tall {
-        min_v[1] + (max_v[1] - min_v[1]) * 0.84
-    } else {
-        0.5 * (min_v[1] + max_v[1])
-    };
-    let scale = if is_humanoid_tall {
-        2.1 / extent
-    } else {
-        0.56 / extent
-    };
-    let cx = 0.5 * (min_v[0] + max_v[0]);
-    let cz = 0.5 * (min_v[2] + max_v[2]);
-
-    for v in &mut all_verts {
-        v.position[0] = (v.position[0] - cx) * scale;
-        v.position[1] = (v.position[1] - center_y) * scale;
-        v.position[2] = (v.position[2] - cz) * scale;
-    }
-
-    let name = path
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "avatar.glb".to_string());
-
-    Ok(LoadedGlbMesh {
-        name,
-        vertices: all_verts,
-        indices: all_indices,
-    })
+    out
 }
 
-// ============================================================================
-// PROCEDURAL ARTICULATED 52-BLENDSHAPE + TRUEGAZE 3D GEOMETRY BUILDERS
-// ============================================================================
-
-#[allow(clippy::too_many_arguments)]
-fn push_ellipsoid(
-    verts: &mut Vec<AvatarVertex>,
-    indices: &mut Vec<u32>,
-    center: [f32; 3],
-    radii: [f32; 3],
-    rings: u32,
-    sectors: u32,
-    color: [f32; 4],
-    rot_yaw_pitch: Option<(f32, f32)>,
-) {
-    let base = verts.len() as u32;
-    let (sy_rot, cy_rot, sp_rot, cp_rot) = if let Some((yw, pt)) = rot_yaw_pitch {
-        let (sy, cy) = yw.to_radians().sin_cos();
-        let (sp, cp) = pt.to_radians().sin_cos();
-        (sy, cy, sp, cp)
-    } else {
-        (0.0, 1.0, 0.0, 1.0)
-    };
-
+fn build_fallback_sculpted_bust(bs: &ArkIt52Weights, gaze: &GazeKinematicsStep) -> PbrScene {
+    let mut head = PbrSubMesh::new(
+        "FallbackSculptedHead",
+        MaterialKind::Skin,
+        [218, 174, 148],
+        0.44,
+        0.0,
+        AlphaMode::Opaque,
+        false,
+    );
+    let jaw_open = bs.get("jawOpen");
+    let rings = 28u32;
+    let segs = 36u32;
     for r in 0..=rings {
         let v = (r as f32) / (rings as f32);
-        let phi = (v - 0.5) * PI;
-        let (sin_p, cos_p) = phi.sin_cos();
-        for s in 0..=sectors {
-            let u = (s as f32) / (sectors as f32);
+        let phi = v * PI;
+        let (sp, cp) = phi.sin_cos();
+        for s in 0..=segs {
+            let u = (s as f32) / (segs as f32);
             let theta = (u - 0.5) * 2.0 * PI;
-            let (sin_t, cos_t) = theta.sin_cos();
-
-            let mut lx = radii[0] * cos_p * sin_t;
-            let mut ly = radii[1] * sin_p;
-            let mut lz = radii[2] * cos_p * cos_t;
-
-            let mut nx = cos_p * sin_t / radii[0].max(1e-4);
-            let mut ny = sin_p / radii[1].max(1e-4);
-            let mut nz = cos_p * cos_t / radii[2].max(1e-4);
-
-            if rot_yaw_pitch.is_some() {
-                // Pitch around X then Yaw around Y
-                let ly1 = ly * cp_rot - lz * sp_rot;
-                let lz1 = ly * sp_rot + lz * cp_rot;
-                let lx2 = lx * cy_rot + lz1 * sy_rot;
-                let lz2 = -lx * sy_rot + lz1 * cy_rot;
-                lx = lx2;
-                ly = ly1;
-                lz = lz2;
-
-                let ny1 = ny * cp_rot - nz * sp_rot;
-                let nz1 = ny * sp_rot + nz * cp_rot;
-                let nx2 = nx * cy_rot + nz1 * sy_rot;
-                let nz2 = -nx * sy_rot + nz1 * cy_rot;
-                nx = nx2;
-                ny = ny1;
-                nz = nz2;
+            let (st, ct) = theta.sin_cos();
+            let mut x = 0.52 * sp * st;
+            let mut y = 0.68 * cp + 0.06;
+            let z = 0.56 * sp * ct;
+            if y < -0.10 && z > 0.0 {
+                let chin_t = ((-0.10 - y) / 0.55).clamp(0.0, 1.0);
+                x *= 1.0 - 0.24 * chin_t;
+                y -= jaw_open * 0.14 * chin_t;
             }
-
-            let n_len = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
-            verts.push(AvatarVertex {
-                position: [center[0] + lx, center[1] + ly, center[2] + lz],
-                normal: [nx / n_len, ny / n_len, nz / n_len],
-                uv: [u, 1.0 - v],
-                color,
-            });
+            head.positions.push(Vec3::new(x, y, z));
+            head.uvs.push([u, v]);
+            head.colors.push([0.0, 1.0, 0.35, 1.0]);
         }
     }
-
-    let stride = sectors + 1;
+    let row = segs + 1;
     for r in 0..rings {
-        for s in 0..sectors {
-            let i0 = base + r * stride + s;
+        for s in 0..segs {
+            let i0 = r * row + s;
             let i1 = i0 + 1;
-            let i2 = i0 + stride;
+            let i2 = (r + 1) * row + s;
             let i3 = i2 + 1;
-            indices.extend_from_slice(&[i0, i2, i1, i1, i2, i3]);
+            head.indices.push([i0, i2, i1]);
+            head.indices.push([i1, i2, i3]);
         }
+    }
+    head.recompute_normals();
+    head.recompute_tangents();
+    let _ = gaze;
+    PbrScene {
+        submeshes: vec![head],
+        eye_centers: [Vec3::new(-0.22, 0.14, 0.48), Vec3::new(0.22, 0.14, 0.48)],
+        eye_radius: 0.095,
     }
 }
 
-/// Build Mode A dynamic 3D Digital Twin vertices driven at 60 Hz by ARKit-52 + `TrueGazeSolver`.
-pub fn build_mode_a_3d_twin_mesh(
-    bs: &ArkIt52Weights,
-    gaze: &GazeKinematicsStep,
-) -> (Vec<AvatarVertex>, Vec<u32>) {
-    let mut verts = Vec::with_capacity(2400);
-    let mut indices = Vec::with_capacity(9600);
-
-    let jaw_open = bs.get("jawOpen");
-    let smile = 0.5 * (bs.get("mouthSmileLeft") + bs.get("mouthSmileRight"));
-    let pucker = bs.get("mouthPucker");
-    let brow_up = bs.get("browInnerUp").max(bs.get("browOuterUpLeft"));
-    let brow_down = 0.5 * (bs.get("browDownLeft") + bs.get("browDownRight"));
-    let blink_l = gaze.blink_weight.max(bs.get("eyeBlinkLeft"));
-    let blink_r = gaze.blink_weight.max(bs.get("eyeBlinkRight"));
-
-    // 1. Torso / Shoulders & Neck (Cyan-slate sovereign armor — zero purple)
-    push_ellipsoid(
-        &mut verts,
-        &mut indices,
-        [0.0, -0.37, -0.02],
-        [0.27, 0.11, 0.13],
-        12,
-        22,
-        [0.08, 0.24, 0.34, 1.0],
-        None,
-    );
-    push_ellipsoid(
-        &mut verts,
-        &mut indices,
-        [0.0, -0.22, -0.01],
-        [0.072, 0.085, 0.072],
-        10,
-        16,
-        [0.14, 0.22, 0.29, 1.0],
-        None,
-    );
-
-    // 2. Cranium + Articulated Lower Jaw
-    push_ellipsoid(
-        &mut verts,
-        &mut indices,
-        [0.0, 0.03, 0.0],
-        [0.165, 0.205, 0.175],
-        22,
-        30,
-        [0.16, 0.24, 0.32, 1.0],
-        None,
-    );
-    push_ellipsoid(
-        &mut verts,
-        &mut indices,
-        [0.0, -0.105 - jaw_open * 0.032, 0.025],
-        [0.118 - pucker * 0.012, 0.075 + jaw_open * 0.018, 0.125],
-        14,
-        20,
-        [0.15, 0.23, 0.31, 1.0],
-        None,
-    );
-
-    // 3. TrueGaze 3D Eyeballs, Cyan Irises, Pupils, and Blinking Eyelids
-    for (side, blink) in [(-1.0f32, blink_l), (1.0f32, blink_r)] {
-        let ex = side * 0.064;
-        let ey = 0.046;
-        let ez = 0.142;
-
-        // Sclera rotated in 3D by TrueGaze VOR + saccades
-        push_ellipsoid(
-            &mut verts,
-            &mut indices,
-            [ex, ey, ez],
-            [0.031, 0.026 * (1.0 - 0.82 * blink).max(0.14), 0.028],
-            12,
-            16,
-            [0.92, 0.96, 0.99, 1.0],
-            Some((gaze.eye_yaw_deg, gaze.eye_pitch_deg)),
-        );
-
-        if blink < 0.88 {
-            let y_rad = gaze.eye_yaw_deg.to_radians();
-            let p_rad = gaze.eye_pitch_deg.to_radians();
-            let iris_off_x = -y_rad.sin() * 0.024;
-            let iris_off_y = p_rad.sin() * 0.020;
-            let iris_off_z = y_rad.cos() * p_rad.cos() * 0.024;
-
-            // Cyan bioluminescent iris
-            push_ellipsoid(
-                &mut verts,
-                &mut indices,
-                [ex + iris_off_x, ey + iris_off_y, ez + iris_off_z],
-                [0.014, 0.014 * (1.0 - 0.75 * blink), 0.008],
-                10,
-                14,
-                [0.04, 0.78, 0.88, 1.0],
-                None,
-            );
-            // Pupil
-            push_ellipsoid(
-                &mut verts,
-                &mut indices,
-                [ex + iris_off_x * 1.08, ey + iris_off_y * 1.08, ez + iris_off_z + 0.004],
-                [0.0065, 0.0065 * (1.0 - 0.75 * blink), 0.005],
-                8,
-                10,
-                [0.02, 0.04, 0.07, 1.0],
-                None,
-            );
-        }
-
-        // Articulated Eyebrow
-        let brow_y = 0.088 + brow_up * 0.016 - brow_down * 0.014;
-        push_ellipsoid(
-            &mut verts,
-            &mut indices,
-            [ex, brow_y, 0.154],
-            [0.038, 0.007, 0.014],
-            6,
-            10,
-            [0.07, 0.68, 0.78, 1.0],
-            Some((0.0, side * (brow_down - brow_up) * 8.0)),
-        );
-    }
-
-    // 4. Nose bridge & Viseme-Articulated Mouth/Lips
-    push_ellipsoid(
-        &mut verts,
-        &mut indices,
-        [0.0, 0.005, 0.172],
-        [0.018, 0.036, 0.024],
-        8,
-        12,
-        [0.18, 0.27, 0.36, 1.0],
-        None,
-    );
-
-    let mouth_w = (0.052 + smile * 0.018 - pucker * 0.022).max(0.022);
-    let mouth_h = (0.008 + jaw_open * 0.034).max(0.006);
-    let mouth_y = -0.068 - jaw_open * 0.016 + smile * 0.006;
-
-    // Outer emerald/cyan lip ring
-    push_ellipsoid(
-        &mut verts,
-        &mut indices,
-        [0.0, mouth_y, 0.156],
-        [mouth_w, mouth_h + 0.006, 0.016],
-        10,
-        18,
-        [0.06, 0.76, 0.62, 1.0],
-        None,
-    );
-    // Inner dark oral cavity when jaw opens
-    if jaw_open > 0.04 {
-        push_ellipsoid(
-            &mut verts,
-            &mut indices,
-            [0.0, mouth_y, 0.161],
-            [mouth_w * 0.76, mouth_h * 0.78, 0.012],
-            8,
-            14,
-            [0.02, 0.04, 0.06, 1.0],
-            None,
-        );
-    }
-
-    (verts, indices)
-}
-
-/// Build Mode B 3D UV-Textured Official Virtual ID Likeness Relief Mesh (32x32 deformed facial surface).
-pub fn build_mode_b_uv_likeness_mesh(
-    bs: &ArkIt52Weights,
-    gaze: &GazeKinematicsStep,
-) -> (Vec<AvatarVertex>, Vec<u32>) {
-    let cols = 32u32;
-    let rows = 32u32;
-    let mut verts = Vec::with_capacity(((cols + 1) * (rows + 1)) as usize);
-    let mut indices = Vec::with_capacity((cols * rows * 6) as usize);
-
-    let jaw_open = bs.get("jawOpen");
-    let smile = 0.5 * (bs.get("mouthSmileLeft") + bs.get("mouthSmileRight"));
-    let pucker = bs.get("mouthPucker");
-    let blink = gaze.blink_weight.max(bs.get("eyeBlinkLeft"));
-
-    for r in 0..=rows {
-        let v = (r as f32) / (rows as f32); // 0 = top of forehead, 1 = chin/neck
-        let ny = 0.5 - v;
-        for c in 0..=cols {
-            let u = (c as f32) / (cols as f32); // 0 = left cheek, 1 = right cheek
-            let nx = u - 0.5;
-
-            let radial2 = (nx * 2.0) * (nx * 2.0) + (ny * 1.85) * (ny * 1.85);
-            // Smooth 3D anatomical facial dome + nose ridge + eye sockets
-            let dome_z = (1.0 - radial2.min(1.0)).sqrt() * 0.135;
-            let nose_ridge = (-((nx * 9.5).powi(2)) - (((v - 0.48) * 5.2).powi(2))).exp() * 0.036;
-            let eye_socket = (-((((nx.abs() - 0.18) * 11.0).powi(2)) + (((v - 0.38) * 12.0).powi(2)))).exp() * -0.012;
-
-            let mut px = nx * 0.36;
-            let mut py = ny * 0.44;
-            let pz = dome_z + nose_ridge + eye_socket;
-
-            // Articulated jaw & lip deformation in UV-mapped 3D space
-            let mouth_mask = (-((nx * 5.2).powi(2)) - (((v - 0.72) * 7.5).powi(2))).exp();
-            if v > 0.66 {
-                py -= jaw_open * 0.042 * mouth_mask;
-                px *= 1.0 - pucker * 0.18 * mouth_mask + smile * 0.10 * mouth_mask;
-            }
-            // Subtle eyelid closure UV pinch on blink
-            let mut uv_y = v;
-            let eye_mask = (-((((nx.abs() - 0.18) * 9.0).powi(2)) + (((v - 0.38) * 14.0).powi(2)))).exp();
-            uv_y += (0.38 - v) * blink * 0.55 * eye_mask;
-
-            // Feathered elliptical alpha border so Transparent Desktop Overlay has zero square edges
-            let edge_alpha = ((1.02 - radial2.sqrt()) * 5.5).clamp(0.0, 1.0);
-
-            let n_vec = [nx * 0.85, ny * 0.75, 1.0];
-            let n_len = (n_vec[0] * n_vec[0] + n_vec[1] * n_vec[1] + n_vec[2] * n_vec[2]).sqrt();
-
-            verts.push(AvatarVertex {
-                position: [px, py, pz],
-                normal: [n_vec[0] / n_len, n_vec[1] / n_len, n_vec[2] / n_len],
-                uv: [u, uv_y.clamp(0.0, 1.0)],
-                color: [1.0, 1.0, 1.0, edge_alpha],
-            });
-        }
-    }
-
-    let stride = cols + 1;
-    for r in 0..rows {
-        for c in 0..cols {
-            let i0 = r * stride + c;
-            let i1 = i0 + 1;
-            let i2 = i0 + stride;
-            let i3 = i2 + 1;
-            indices.extend_from_slice(&[i0, i2, i1, i1, i2, i3]);
-        }
-    }
-
-    (verts, indices)
-}
-
-fn default_calibration_rgba(size: u32) -> Vec<u8> {
-    let mut rgba = vec![0u8; (size * size * 4) as usize];
-    for y in 0..size {
-        let vf = (y as f32) / (size as f32);
-        for x in 0..size {
-            let uf = (x as f32) / (size as f32);
-            let idx = ((y * size + x) * 4) as usize;
-            let grid = ((x % 24 == 0) || (y % 24 == 0)) as u8;
-            let cx = uf - 0.5;
-            let cy = vf - 0.5;
-            let r2 = (cx * 2.0) * (cx * 2.0) + (cy * 1.9) * (cy * 1.9);
-            let alpha = ((1.05 - r2.sqrt()) * 5.0).clamp(0.0, 1.0);
-            // Warm sovereign cyan/slate portrait calibration grid (zero purple)
-            rgba[idx] = 24 + grid * 25;
-            rgba[idx + 1] = 88 + ((1.0 - vf) * 55.0) as u8 + grid * 65;
-            rgba[idx + 2] = 118 + ((1.0 - r2.min(1.0)) * 75.0) as u8 + grid * 55;
-            rgba[idx + 3] = (alpha * 255.0) as u8;
-        }
-    }
-    rgba
-}
-
-// ============================================================================
-// WGPU DUAL-AVATAR RENDER PIPELINE
-// ============================================================================
-
-pub struct DualAvatarRenderer {
-    pipeline: wgpu::RenderPipeline,
-    uniform_buf: wgpu::Buffer,
-    bind_group: wgpu::BindGroup,
-    likeness_tex: wgpu::Texture,
-    depth_view: wgpu::TextureView,
-    depth_size: (u32, u32),
-    custom_glb: Option<(String, wgpu::Buffer, wgpu::Buffer, u32)>,
-    pub has_captured_likeness: bool,
-}
-
-impl DualAvatarRenderer {
-    pub fn new(
+impl DualAvatarWgpuRenderer {
+    fn upload_rgba_tex(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        target_format: wgpu::TextureFormat,
+        label: &str,
         width: u32,
         height: u32,
-    ) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("impression_dual_avatar_wgsl"),
-            source: wgpu::ShaderSource::Wgsl(WGSL_SHADER.into()),
-        });
-
-        let likeness_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("virtual_id_uv_likeness_tex"),
+        srgb: bool,
+        pixels: &[u8],
+    ) -> CachedGpuTexture {
+        let format = if srgb {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        };
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
             size: wgpu::Extent3d {
-                width: LIKENESS_TEX_SIZE,
-                height: LIKENESS_TEX_SIZE,
+                width: width.max(1),
+                height: height.max(1),
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-
-        let init_rgba = default_calibration_rgba(LIKENESS_TEX_SIZE);
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
-                texture: &likeness_tex,
+                texture: &tex,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &init_rgba,
+            pixels,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(LIKENESS_TEX_SIZE * 4),
-                rows_per_image: Some(LIKENESS_TEX_SIZE),
+                bytes_per_row: Some(width.max(1) * 4),
+                rows_per_image: Some(height.max(1)),
             },
             wgpu::Extent3d {
-                width: LIKENESS_TEX_SIZE,
-                height: LIKENESS_TEX_SIZE,
+                width: width.max(1),
+                height: height.max(1),
                 depth_or_array_layers: 1,
             },
         );
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        CachedGpuTexture { _tex: tex, view }
+    }
 
-        let tex_view = likeness_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("likeness_linear_sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        surface_format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        Self::new_with_repo_root(
+            device,
+            queue,
+            surface_format,
+            width,
+            height,
+            Path::new(r"d:\Projects\impressioncore"),
+        )
+    }
+
+    pub fn new_with_repo_root(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        surface_format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        repo_root: &Path,
+    ) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("impressioncore_pbr_avatar_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(PBR_WGSL.into()),
         });
 
-        let init_uniforms = SceneUniforms {
-            view_proj: mat4_identity(),
-            head_model: mat4_identity(),
-            params: [0.0; 4],
-        };
-        let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("avatar_scene_uniforms"),
-            contents: bytemuck::bytes_of(&init_uniforms),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("avatar_bgl"),
+        let global_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pbr_global_bgl"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
@@ -854,62 +337,154 @@ impl DualAvatarRenderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
             ],
         });
 
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("avatar_bg"),
-            layout: &bgl,
+        let mat_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pbr_mat_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let global_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("pbr_global_ubo"),
+            contents: bytemuck::bytes_of(&GlobalUniforms::zeroed()),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let hdri_tex = Self::upload_rgba_tex(
+            device,
+            queue,
+            "studio_hdri",
+            128,
+            64,
+            false,
+            &generate_studio_hdri_rgba8(128, 64),
+        );
+        let brdf_tex = Self::upload_rgba_tex(
+            device,
+            queue,
+            "brdf_lut",
+            64,
+            64,
+            false,
+            &generate_brdf_lut_rgba8(64),
+        );
+        let hdri_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("hdri_sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let mat_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("mat_sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        let global_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pbr_global_bg"),
+            layout: &global_bgl,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: uniform_buf.as_entire_binding(),
+                    resource: global_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&tex_view),
+                    resource: wgpu::BindingResource::TextureView(&hdri_tex.view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
+                    resource: wgpu::BindingResource::Sampler(&hdri_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&brdf_tex.view),
                 },
             ],
         });
 
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("avatar_pipeline_layout"),
-            bind_group_layouts: &[&bgl],
+        let backdrop_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("backdrop_layout"),
+            bind_group_layouts: &[&global_bgl],
             push_constant_ranges: &[],
         });
-
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("dual_avatar_fp32_pipeline"),
-            layout: Some(&pipeline_layout),
+        let backdrop_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("backdrop_pipeline"),
+            layout: Some(&backdrop_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[AvatarVertex::layout()],
+                entry_point: Some("vs_backdrop"),
+                buffers: &[],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: Some("fs_main"),
+                entry_point: Some("fs_backdrop"),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: target_format,
+                    format: surface_format,
                     blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
+            primitive: wgpu::PrimitiveState::default(),
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH_FORMAT,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::LessEqual,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::Always,
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
@@ -918,26 +493,126 @@ impl DualAvatarRenderer {
             cache: None,
         });
 
-        let (depth_view, depth_size) = Self::create_depth_view(device, width.max(1), height.max(1));
+        let mesh_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pbr_mesh_layout"),
+            bind_group_layouts: &[&global_bgl, &mat_bgl],
+            push_constant_ranges: &[],
+        });
+
+        let make_mesh_pipeline = |label: &str, cull: Option<wgpu::Face>, depth_write: bool| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&mesh_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[PbrVertex::layout()],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: surface_format,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: cull,
+                    front_face: wgpu::FrontFace::Ccw,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: depth_write,
+                    depth_compare: wgpu::CompareFunction::LessEqual,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            })
+        };
+
+        let opaque_single_pipeline =
+            make_mesh_pipeline("pbr_opaque_single", Some(wgpu::Face::Back), true);
+        let opaque_double_pipeline = make_mesh_pipeline("pbr_opaque_double", None, true);
+        let blend_single_pipeline =
+            make_mesh_pipeline("pbr_blend_single", Some(wgpu::Face::Back), false);
+        let blend_double_pipeline = make_mesh_pipeline("pbr_blend_double", None, false);
+
+        let white_srgb =
+            Self::upload_rgba_tex(device, queue, "white_1x1", 1, 1, true, &[255, 255, 255, 255]);
+        let flat_normal = Self::upload_rgba_tex(
+            device,
+            queue,
+            "flat_normal_1x1",
+            1,
+            1,
+            false,
+            &[128, 128, 255, 255],
+        );
+
+        let (depth_tex, depth_view, depth_size) = Self::create_depth_view(device, width, height);
+
+        let cc0_rig = discover_cc0_human_dir(repo_root).and_then(|d| Cc0HumanRig::load_from_dir(&d).ok());
+        let personas = discover_studio_personas(repo_root);
+        let (active_persona_idx, active_persona_rig) = if let Some(first) = personas.first() {
+            match PhotorealPersonaRig::from_image_path(&first.path, &first.label) {
+                Ok(rig) => (Some(0), rig),
+                Err(_) => (None, PhotorealPersonaRig::from_synthetic_studio(256, 256)),
+            }
+        } else {
+            (None, PhotorealPersonaRig::from_synthetic_studio(256, 256))
+        };
 
         Self {
-            pipeline,
-            uniform_buf,
-            bind_group,
-            likeness_tex,
+            backdrop_pipeline,
+            opaque_single_pipeline,
+            opaque_double_pipeline,
+            blend_single_pipeline,
+            blend_double_pipeline,
+            global_buf,
+            global_bg,
+            _hdri_tex: hdri_tex,
+            _brdf_tex: brdf_tex,
+            _hdri_sampler: hdri_sampler,
+            mat_bgl,
+            mat_sampler,
+            white_srgb,
+            flat_normal,
+            tex_cache: HashMap::new(),
+            persona_gpu_tex: None,
+            _depth_tex: depth_tex,
             depth_view,
             depth_size,
-            custom_glb: None,
-            has_captured_likeness: false,
+            surface_is_srgb: surface_format.is_srgb(),
+            boot_instant: Instant::now(),
+            cc0_rig,
+            cc0_config: Cc0CharacterConfig::default(),
+            camera_orbit: CameraOrbit::default(),
+            custom_gltf: None,
+            personas,
+            active_persona_idx,
+            active_persona_rig,
         }
     }
 
-    fn create_depth_view(device: &wgpu::Device, w: u32, h: u32) -> (wgpu::TextureView, (u32, u32)) {
+    fn create_depth_view(
+        device: &wgpu::Device,
+        w: u32,
+        h: u32,
+    ) -> (wgpu::Texture, wgpu::TextureView, (u32, u32)) {
+        let sz = (w.max(1), h.max(1));
         let tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("avatar_depth_tex"),
+            label: Some("pbr_avatar_depth"),
             size: wgpu::Extent3d {
-                width: w.max(1),
-                height: h.max(1),
+                width: sz.0,
+                height: sz.1,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -947,113 +622,94 @@ impl DualAvatarRenderer {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
-        (tex.create_view(&wgpu::TextureViewDescriptor::default()), (w.max(1), h.max(1)))
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        (tex, view, sz)
     }
 
     pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
-        let w = width.max(1);
-        let h = height.max(1);
-        if self.depth_size != (w, h) {
-            let (view, sz) = Self::create_depth_view(device, w, h);
+        let sz = (width.max(1), height.max(1));
+        if self.depth_size != sz {
+            let (tex, view, actual) = Self::create_depth_view(device, sz.0, sz.1);
+            self._depth_tex = tex;
             self.depth_view = view;
-            self.depth_size = sz;
+            self.depth_size = actual;
         }
     }
 
-    pub fn load_custom_glb(&mut self, device: &wgpu::Device, path: &Path) -> Result<String, String> {
-        let mesh = load_glb_or_vrm_file(path)?;
-        let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("custom_glb_vb"),
-            contents: bytemuck::cast_slice(&mesh.vertices),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("custom_glb_ib"),
-            contents: bytemuck::cast_slice(&mesh.indices),
-            usage: wgpu::BufferUsages::INDEX,
-        });
-        let name = mesh.name.clone();
-        self.custom_glb = Some((mesh.name, vb, ib, mesh.indices.len() as u32));
-        Ok(name)
+    pub fn has_cc0_human_rig(&self) -> bool {
+        self.cc0_rig.is_some()
+    }
+
+    pub fn load_custom_glb(&mut self, _device: &wgpu::Device, path: &Path) -> Result<String, String> {
+        let gltf = load_gltf_avatar_from_path(path)?;
+        let summary = format!(
+            "{} ({} tris, {} ARKit morphs)",
+            gltf.source_name,
+            gltf.total_triangles,
+            gltf.recognized_morphs.len()
+        );
+        self.custom_gltf = Some(gltf);
+        Ok(summary)
     }
 
     pub fn clear_custom_glb(&mut self) {
-        self.custom_glb = None;
+        self.custom_gltf = None;
     }
 
     pub fn active_glb_name(&self) -> Option<&str> {
-        self.custom_glb.as_ref().map(|(n, _, _, _)| n.as_str())
+        self.custom_gltf.as_ref().map(|g| g.source_name.as_str())
     }
 
-    /// Upload a cropped BGRA camera/Kinect portrait into the Mode B GPU UV Likeness Texture.
+    pub fn select_studio_persona(&mut self, index: usize) -> Result<String, String> {
+        let entry = self
+            .personas
+            .get(index)
+            .ok_or_else(|| "Invalid persona index".to_string())?;
+        let rig = PhotorealPersonaRig::from_image_path(&entry.path, &entry.label)?;
+        let label = rig.label.clone();
+        self.active_persona_idx = Some(index);
+        self.active_persona_rig = rig;
+        Ok(label)
+    }
+
     pub fn upload_likeness_bgra(
         &mut self,
-        queue: &wgpu::Queue,
+        _queue: &wgpu::Queue,
         bgra: &[u8],
         width: u32,
         height: u32,
         bbox: Option<[i32; 4]>,
     ) -> Result<(), String> {
-        if width < 16 || height < 16 || bgra.len() < (width as usize) * (height as usize) * 4 {
-            return Err("Invalid BGRA frame for UV likeness upload".to_string());
-        }
-        let (x0, y0, cw, ch) = if let Some([bx, by, bw, bh]) = bbox {
-            let x1 = bx.clamp(0, (width as i32) - 1);
-            let y1 = by.clamp(0, (height as i32) - 1);
-            let x2 = (bx + bw).clamp(x1 + 1, width as i32);
-            let y2 = (by + bh).clamp(y1 + 1, height as i32);
-            if (x2 - x1) >= 32 && (y2 - y1) >= 32 {
-                (x1 as u32, y1 as u32, (x2 - x1) as u32, (y2 - y1) as u32)
-            } else {
-                (0, 0, width, height)
-            }
-        } else {
-            (0, 0, width, height)
-        };
-
-        let dst = LIKENESS_TEX_SIZE as usize;
-        let mut rgba = vec![0u8; dst * dst * 4];
-        for dy in 0..dst {
-            let sy = y0 + ((dy as u32) * ch) / (LIKENESS_TEX_SIZE);
-            let iy = sy.min(height - 1) as usize;
-            for dx in 0..dst {
-                let sx = x0 + ((dx as u32) * cw) / (LIKENESS_TEX_SIZE);
-                let ix = sx.min(width - 1) as usize;
-                let src_idx = (iy * (width as usize) + ix) * 4;
-                let dst_idx = (dy * dst + dx) * 4;
-                rgba[dst_idx] = bgra[src_idx + 2];     // R
-                rgba[dst_idx + 1] = bgra[src_idx + 1]; // G
-                rgba[dst_idx + 2] = bgra[src_idx];     // B
-                rgba[dst_idx + 3] = 255;               // A
-            }
-        }
-
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.likeness_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(LIKENESS_TEX_SIZE * 4),
-                rows_per_image: Some(LIKENESS_TEX_SIZE),
-            },
-            wgpu::Extent3d {
-                width: LIKENESS_TEX_SIZE,
-                height: LIKENESS_TEX_SIZE,
-                depth_or_array_layers: 1,
-            },
-        );
-        self.has_captured_likeness = true;
+        let rig = PhotorealPersonaRig::from_bgra_capture(bgra, width, height, bbox)?;
+        self.active_persona_idx = None;
+        self.active_persona_rig = rig;
         Ok(())
+    }
+
+    fn populate_cached_tex(
+        tex_cache: &mut HashMap<u64, CachedGpuTexture>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        asset: &Option<TextureAsset>,
+    ) {
+        if let Some(tex) = asset {
+            tex_cache.entry(tex.id).or_insert_with(|| {
+                Self::upload_rgba_tex(
+                    device,
+                    queue,
+                    "cached_avatar_tex",
+                    tex.width,
+                    tex.height,
+                    tex.srgb,
+                    &tex.pixels,
+                )
+            });
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn render_avatar_pass(
-        &self,
+        &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
@@ -1067,70 +723,375 @@ impl DualAvatarRenderer {
         gaze: &GazeKinematicsStep,
         speaking: bool,
     ) {
-        let (w, h) = self.depth_size;
-        let aspect = (w as f32) / (h.max(1) as f32);
-        let proj = mat4_perspective_wgpu(36.0f32.to_radians(), aspect, 0.1, 10.0);
-        // Shift avatar slightly right when Studio left panel is visible
-        let x_offset = match window_mode {
-            WindowDisplayMode::DesktopStudio => 0.11,
-            WindowDisplayMode::TransparentCompanionOverlay => 0.0,
-        };
-        let view = mat4_translation(x_offset, 0.03, -1.08);
-        let view_proj = mat4_mul(proj, view);
-        let head_model = mat4_euler_yxz(
-            head_yaw_deg.to_radians(),
-            head_pitch_deg.to_radians(),
-            head_roll_deg.to_radians(),
+        let (vw, vh) = self.depth_size;
+        let aspect = (vw as f32) / (vh.max(1) as f32);
+        let is_overlay = matches!(
+            window_mode,
+            WindowDisplayMode::TransparentCompanionOverlay
         );
-
-        let use_tex = matches!(avatar_mode, AvatarRenderMode::PhotorealUvLikeness);
-        let uniforms = SceneUniforms {
-            view_proj,
-            head_model,
-            params: [
-                if use_tex { 1.0 } else { 0.0 },
-                if speaking { 1.0 } else { 0.0 },
-                blendshapes.get("jawOpen"),
-                gaze.blink_weight,
-            ],
-        };
-        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
-
-        let clear_color = match window_mode {
-            WindowDisplayMode::DesktopStudio => wgpu::Color {
-                r: 0.032,
-                g: 0.052,
-                b: 0.082,
-                a: 1.0,
-            },
-            WindowDisplayMode::TransparentCompanionOverlay => wgpu::Color::TRANSPARENT,
+        let time_secs = self.boot_instant.elapsed().as_secs_f32();
+        let speech_energy = if speaking {
+            (0.25 + blendshapes.get("jawOpen") * 0.75).clamp(0.0, 1.0)
+        } else {
+            0.0
         };
 
-        let temp_buffers: Option<(wgpu::Buffer, wgpu::Buffer, u32)> =
-            if avatar_mode == AvatarRenderMode::Twin3DVrm && self.custom_glb.is_some() {
-                None
-            } else {
-                let (verts, idxs) = match avatar_mode {
-                    AvatarRenderMode::Twin3DVrm => build_mode_a_3d_twin_mesh(blendshapes, gaze),
-                    AvatarRenderMode::PhotorealUvLikeness => {
-                        build_mode_b_uv_likeness_mesh(blendshapes, gaze)
-                    }
+        // Offset camera target slightly left when Studio 320px left dock is visible so avatar centers in viewport
+        let studio_shift_x = if is_overlay { 0.0 } else { -0.28 };
+        let orbit_yaw = self.camera_orbit.yaw_deg.to_radians();
+        let orbit_pitch = self.camera_orbit.pitch_deg.clamp(-35.0, 35.0).to_radians();
+        let dist = if self.cc0_config.full_body && avatar_mode == AvatarRenderMode::Twin3DVrm {
+            self.camera_orbit.distance * 1.32
+        } else {
+            self.camera_orbit.distance
+        };
+        let target = [studio_shift_x, self.camera_orbit.target_y, 0.0];
+        let cam_eye = [
+            target[0] + dist * orbit_pitch.cos() * orbit_yaw.sin(),
+            target[1] + dist * orbit_pitch.sin(),
+            target[2] + dist * orbit_pitch.cos() * orbit_yaw.cos(),
+        ];
+        let view = Mat4::look_at_rh(cam_eye, target, [0.0, 1.0, 0.0]);
+        let proj = Mat4::perspective_wgpu(0.42, aspect, 0.25, 35.0);
+        let view_proj = proj.mul(view);
+
+        let mut draw_calls: Vec<SubMeshDrawCall> = Vec::new();
+        let mut eye_l = Vec3::new(-0.22, 0.14, 0.48);
+        let mut eye_r = Vec3::new(0.22, 0.14, 0.48);
+        let mut eye_rad = 0.095f32;
+
+        match avatar_mode {
+            AvatarRenderMode::Twin3DVrm => {
+                let scene = if let Some(ref gltf) = self.custom_gltf {
+                    gltf.build_posed_scene(
+                        blendshapes,
+                        head_yaw_deg.to_radians(),
+                        (-head_pitch_deg).to_radians(),
+                        head_roll_deg.to_radians(),
+                    )
+                } else if let Some(ref cc0) = self.cc0_rig {
+                    cc0.build_posed_scene(
+                        &self.cc0_config,
+                        blendshapes,
+                        gaze,
+                        head_yaw_deg,
+                        head_pitch_deg,
+                        head_roll_deg,
+                        time_secs,
+                        speech_energy,
+                    )
+                } else {
+                    build_fallback_sculpted_bust(blendshapes, gaze)
                 };
-                let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("dynamic_avatar_vb"),
-                    contents: bytemuck::cast_slice(&verts),
-                    usage: wgpu::BufferUsages::VERTEX,
-                });
-                let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("dynamic_avatar_ib"),
-                    contents: bytemuck::cast_slice(&idxs),
-                    usage: wgpu::BufferUsages::INDEX,
-                });
-                Some((vb, ib, idxs.len() as u32))
-            };
+
+                eye_l = scene.eye_centers[0];
+                eye_r = scene.eye_centers[1];
+                eye_rad = scene.eye_radius;
+
+                for sm in &scene.submeshes {
+                    if sm.indices.is_empty() || sm.positions.is_empty() {
+                        continue;
+                    }
+                    let (verts, idxs) = sm.pack_vertices_and_indices();
+                    let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("pbr_sm_vb"),
+                        contents: bytemuck::cast_slice(&verts),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    });
+                    let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("pbr_sm_ib"),
+                        contents: bytemuck::cast_slice(&idxs),
+                        usage: wgpu::BufferUsages::INDEX,
+                    });
+
+                    let fourth_w = if sm.material == MaterialKind::Skin {
+                        self.cc0_config.blush
+                    } else {
+                        1.0
+                    };
+                    let scanned_or_cutout = match sm.material {
+                        MaterialKind::Skin | MaterialKind::EyeInner => {
+                            if sm.is_scanned_asset {
+                                1.0
+                            } else {
+                                0.0
+                            }
+                        }
+                        _ => {
+                            if sm.alpha_mode == AlphaMode::AlphaCutout {
+                                1.0
+                            } else {
+                                0.0
+                            }
+                        }
+                    };
+
+                    let mat_ubo = MaterialUniforms {
+                        base_color: [
+                            types::srgb_u8_to_linear(sm.base_color_rgb[0]),
+                            types::srgb_u8_to_linear(sm.base_color_rgb[1]),
+                            types::srgb_u8_to_linear(sm.base_color_rgb[2]),
+                            fourth_w,
+                        ],
+                        params: [
+                            sm.roughness,
+                            sm.metallic,
+                            (sm.material as u32) as f32,
+                            scanned_or_cutout,
+                        ],
+                    };
+                    let mat_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("pbr_mat_ubo"),
+                        contents: bytemuck::bytes_of(&mat_ubo),
+                        usage: wgpu::BufferUsages::UNIFORM,
+                    });
+
+                    Self::populate_cached_tex(
+                        &mut self.tex_cache,
+                        device,
+                        queue,
+                        &sm.custom_albedo,
+                    );
+                    Self::populate_cached_tex(
+                        &mut self.tex_cache,
+                        device,
+                        queue,
+                        &sm.custom_normal,
+                    );
+                    let albedo_view = sm
+                        .custom_albedo
+                        .as_ref()
+                        .and_then(|t| self.tex_cache.get(&t.id))
+                        .map(|c| &c.view)
+                        .unwrap_or(&self.white_srgb.view);
+                    let normal_view = sm
+                        .custom_normal
+                        .as_ref()
+                        .and_then(|t| self.tex_cache.get(&t.id))
+                        .map(|c| &c.view)
+                        .unwrap_or(&self.flat_normal.view);
+
+                    let mat_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("pbr_mat_bg"),
+                        layout: &self.mat_bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: mat_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(albedo_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::TextureView(normal_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::Sampler(&self.mat_sampler),
+                            },
+                        ],
+                    });
+
+                    draw_calls.push(SubMeshDrawCall {
+                        vb,
+                        ib,
+                        _mat_buf: mat_buf,
+                        index_count: idxs.len() as u32,
+                        mat_bg,
+                        alpha_mode: sm.alpha_mode,
+                        double_sided: sm.double_sided,
+                    });
+                }
+            }
+            AvatarRenderMode::PhotorealUvLikeness => {
+                let drive = PhotorealFrameDrive::from_live_rig(
+                    head_yaw_deg,
+                    head_pitch_deg,
+                    head_roll_deg,
+                    blendshapes,
+                    gaze,
+                    time_secs,
+                );
+                let (pw, ph, rgba) = self.active_persona_rig.synthesize_frame_rgba(&drive);
+                let need_alloc = match self.persona_gpu_tex {
+                    Some((cw, ch, _, _)) => cw != pw || ch != ph,
+                    None => true,
+                };
+                if need_alloc {
+                    let tex = device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("photoreal_persona_live_tex"),
+                        size: wgpu::Extent3d {
+                            width: pw.max(1),
+                            height: ph.max(1),
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                    });
+                    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                    self.persona_gpu_tex = Some((pw, ph, tex, view));
+                }
+                if let Some((cw, ch, ref tex, ref p_view)) = self.persona_gpu_tex {
+                    queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        rgba,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(cw * 4),
+                            rows_per_image: Some(ch),
+                        },
+                        wgpu::Extent3d {
+                            width: cw,
+                            height: ch,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+
+                    let card_aspect = (cw as f32) / (ch.max(1) as f32);
+                    let half_h = 1.04f32;
+                    let half_w = half_h * card_aspect;
+                    let cy = self.camera_orbit.target_y;
+                    let quad_verts = [
+                        PbrVertex {
+                            position: [-half_w, cy - half_h, 0.0],
+                            normal: [0.0, 0.0, 1.0],
+                            uv: [0.0, 1.0],
+                            tangent: [1.0, 0.0, 0.0, 1.0],
+                            color: [1.0, 1.0, 1.0, 1.0],
+                        },
+                        PbrVertex {
+                            position: [half_w, cy - half_h, 0.0],
+                            normal: [0.0, 0.0, 1.0],
+                            uv: [1.0, 1.0],
+                            tangent: [1.0, 0.0, 0.0, 1.0],
+                            color: [1.0, 1.0, 1.0, 1.0],
+                        },
+                        PbrVertex {
+                            position: [half_w, cy + half_h, 0.0],
+                            normal: [0.0, 0.0, 1.0],
+                            uv: [1.0, 0.0],
+                            tangent: [1.0, 0.0, 0.0, 1.0],
+                            color: [1.0, 1.0, 1.0, 1.0],
+                        },
+                        PbrVertex {
+                            position: [-half_w, cy + half_h, 0.0],
+                            normal: [0.0, 0.0, 1.0],
+                            uv: [0.0, 0.0],
+                            tangent: [1.0, 0.0, 0.0, 1.0],
+                            color: [1.0, 1.0, 1.0, 1.0],
+                        },
+                    ];
+                    let quad_idxs: [u32; 6] = [0, 1, 2, 0, 2, 3];
+                    let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("persona_card_vb"),
+                        contents: bytemuck::cast_slice(&quad_verts),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    });
+                    let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("persona_card_ib"),
+                        contents: bytemuck::cast_slice(&quad_idxs),
+                        usage: wgpu::BufferUsages::INDEX,
+                    });
+                    let mat_ubo = MaterialUniforms {
+                        base_color: [1.0, 1.0, 1.0, 1.0],
+                        params: [0.5, 0.0, (MaterialKind::PhotorealCard as u32) as f32, 0.0],
+                    };
+                    let mat_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("persona_mat_ubo"),
+                        contents: bytemuck::bytes_of(&mat_ubo),
+                        usage: wgpu::BufferUsages::UNIFORM,
+                    });
+                    let mat_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("persona_mat_bg"),
+                        layout: &self.mat_bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: mat_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(p_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::TextureView(&self.flat_normal.view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::Sampler(&self.mat_sampler),
+                            },
+                        ],
+                    });
+                    draw_calls.push(SubMeshDrawCall {
+                        vb,
+                        ib,
+                        _mat_buf: mat_buf,
+                        index_count: 6,
+                        mat_bg,
+                        alpha_mode: AlphaMode::AlphaBlend,
+                        double_sided: true,
+                    });
+                }
+            }
+        }
+
+        let key_dir = Vec3::new(0.42, 0.44, 0.79).normalize();
+        let rim_dir = Vec3::new(-0.58, 0.35, -0.73).normalize();
+        // Cyan/Emerald rim light — strictly zero purple/violet!
+        let rim_rgb = if speaking {
+            [0.08f32, 0.76, 0.56]
+        } else {
+            [0.12f32, 0.68, 0.84]
+        };
+
+        let global_ubo = GlobalUniforms {
+            view_proj: view_proj.to_cols_2d(),
+            cam_pos: [cam_eye[0], cam_eye[1], cam_eye[2], vw as f32],
+            key_dir_int: [
+                key_dir.x,
+                key_dir.y,
+                key_dir.z,
+                if self.surface_is_srgb { 0.0 } else { 1.0 },
+            ],
+            key_color: [2.25, 2.14, 2.02, 1.05],
+            rim_dir_int: [rim_dir.x, rim_dir.y, rim_dir.z, 0.68],
+            rim_color: [
+                rim_rgb[0],
+                rim_rgb[1],
+                rim_rgb[2],
+                if is_overlay { 1.0 } else { 0.0 },
+            ],
+            bg_color: [0.014, 0.021, 0.032, 0.92],
+            eye_left: [eye_l.x, eye_l.y, eye_l.z, eye_rad],
+            eye_right: [eye_r.x, eye_r.y, eye_r.z, vh as f32],
+        };
+        queue.write_buffer(&self.global_buf, 0, bytemuck::bytes_of(&global_ubo));
+
+        let clear_color = if is_overlay {
+            wgpu::Color::TRANSPARENT
+        } else {
+            wgpu::Color {
+                r: 0.014,
+                g: 0.021,
+                b: 0.032,
+                a: 1.0,
+            }
+        };
 
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("dual_avatar_3d_pass"),
+            label: Some("pbr_dual_avatar_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: color_view,
                 resolve_target: None,
@@ -1151,19 +1112,44 @@ impl DualAvatarRenderer {
             occlusion_query_set: None,
         });
 
-        rpass.set_pipeline(&self.pipeline);
-        rpass.set_bind_group(0, &self.bind_group, &[]);
+        if !is_overlay {
+            rpass.set_pipeline(&self.backdrop_pipeline);
+            rpass.set_bind_group(0, &self.global_bg, &[]);
+            rpass.draw(0..3, 0..1);
+        }
 
-        if let (AvatarRenderMode::Twin3DVrm, Some((_, vb, ib, count))) =
-            (avatar_mode, &self.custom_glb)
-        {
-            rpass.set_vertex_buffer(0, vb.slice(..));
-            rpass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-            rpass.draw_indexed(0..*count, 0, 0..1);
-        } else if let Some((vb, ib, count)) = &temp_buffers {
-            rpass.set_vertex_buffer(0, vb.slice(..));
-            rpass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-            rpass.draw_indexed(0..*count, 0, 0..1);
+        // Pass 1: Opaque & Alpha-Cutout submeshes (Skin, EyeInner, Teeth, Tongue, Hair, Brows, Lashes, Shirt)
+        for dc in &draw_calls {
+            if dc.alpha_mode == AlphaMode::AlphaBlend {
+                continue;
+            }
+            if dc.double_sided {
+                rpass.set_pipeline(&self.opaque_double_pipeline);
+            } else {
+                rpass.set_pipeline(&self.opaque_single_pipeline);
+            }
+            rpass.set_bind_group(0, &self.global_bg, &[]);
+            rpass.set_bind_group(1, &dc.mat_bg, &[]);
+            rpass.set_vertex_buffer(0, dc.vb.slice(..));
+            rpass.set_index_buffer(dc.ib.slice(..), wgpu::IndexFormat::Uint32);
+            rpass.draw_indexed(0..dc.index_count, 0, 0..1);
+        }
+
+        // Pass 2: Transparent submeshes (Wet EyeCornea Catchlights & Photoreal Card)
+        for dc in &draw_calls {
+            if dc.alpha_mode != AlphaMode::AlphaBlend {
+                continue;
+            }
+            if dc.double_sided {
+                rpass.set_pipeline(&self.blend_double_pipeline);
+            } else {
+                rpass.set_pipeline(&self.blend_single_pipeline);
+            }
+            rpass.set_bind_group(0, &self.global_bg, &[]);
+            rpass.set_bind_group(1, &dc.mat_bg, &[]);
+            rpass.set_vertex_buffer(0, dc.vb.slice(..));
+            rpass.set_index_buffer(dc.ib.slice(..), wgpu::IndexFormat::Uint32);
+            rpass.draw_indexed(0..dc.index_count, 0, 0..1);
         }
     }
 }
@@ -1174,7 +1160,8 @@ mod tests {
     use impression_avatar_core::{CognitiveGazeState, TrueGazeSolver};
 
     #[test]
-    fn mode_a_and_mode_b_procedural_meshes_generate_valid_geometry() {
+    fn cc0_rig_and_photoreal_personas_load_and_articulate() {
+        let root = Path::new(r"d:\Projects\impressioncore");
         let mut bs = ArkIt52Weights::default();
         bs.set("jawOpen", 0.65);
         bs.set("mouthSmileLeft", 0.4);
@@ -1182,13 +1169,27 @@ mod tests {
         let mut solver = TrueGazeSolver::new();
         let gaze = solver.step(0.016, 4.0, -2.0, 0.0, 0.0, CognitiveGazeState::Attentive);
 
-        let (va, ia) = build_mode_a_3d_twin_mesh(&bs, &gaze);
-        assert!(va.len() > 500);
-        assert!(ia.len() > 1500 && ia.len().is_multiple_of(3));
+        if let Some(dir) = discover_cc0_human_dir(root) {
+            let rig = Cc0HumanRig::load_from_dir(&dir).expect("load CC0 163-bone rig");
+            assert!(rig.skeleton.bones.len() >= 150);
+            let scene = rig.build_posed_scene(
+                &Cc0CharacterConfig::default(),
+                &bs,
+                &gaze,
+                3.0,
+                -1.5,
+                0.0,
+                1.0,
+                0.5,
+            );
+            assert!(scene.submeshes.len() >= 6);
+        }
 
-        let (vb, ib) = build_mode_b_uv_likeness_mesh(&bs, &gaze);
-        assert_eq!(vb.len(), 33 * 33);
-        assert_eq!(ib.len(), 32 * 32 * 6);
+        let mut persona = PhotorealPersonaRig::from_synthetic_studio(160, 160);
+        let drive = PhotorealFrameDrive::from_live_rig(5.0, -2.0, 0.0, &bs, &gaze, 0.5);
+        let (w, h, rgba) = persona.synthesize_frame_rgba(&drive);
+        assert_eq!((w, h), (160, 160));
+        assert_eq!(rgba.len(), 160 * 160 * 4);
     }
 
     #[test]
@@ -1224,11 +1225,9 @@ mod tests {
         glb.extend_from_slice(b"BIN\0");
         glb.extend_from_slice(&bin);
 
-        let tmp = std::env::temp_dir().join("ic_test_triangle.glb");
-        fs::write(&tmp, &glb).expect("write temp glb");
-        let mesh = load_glb_or_vrm_file(&tmp).expect("parse minimal glb");
-        let _ = fs::remove_file(&tmp);
-        assert_eq!(mesh.vertices.len(), 3);
-        assert_eq!(mesh.indices.len(), 3);
+        let mesh =
+            gltf_pbr::load_gltf_avatar_from_bytes(&glb, "ic_test_triangle.glb", None).expect("parse minimal glb");
+        assert_eq!(mesh.total_vertices, 3);
+        assert_eq!(mesh.total_triangles, 1);
     }
 }

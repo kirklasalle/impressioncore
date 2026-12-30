@@ -3,6 +3,18 @@
 All notable changes to the ImpressionCore project are documented in this file.
 
 
+## [1.2.0] - 2026-12-29
+
+### OpenAvatarStudio 163-Bone CC0 Human PBR+SSS, 60 FPS Photoreal Personas & Multi-Mic Voice HUD
+
+- **Cinema PBR + 163-Bone CC0 Human & Photoreal Personas (`native/impression-avatar/crates/avatar-renderer/`, `crates/avatar-core/`):** Replaced the placeholder procedural mannequin with OpenAvatarStudio's pre-fitted **163-Bone + 60-FACS CC0 MakeHuman Skeletal Human PBR+SSS** (`cc0_rig.rs` + `pbr_shader.wgsl`: pre-integrated skin subsurface scattering, micro-pores, two-layer refracted scanned eyes + wet cornea catchlights, teeth/tongue oral-cavity AO, Kajiya-Kay/Marschner hair, Charlie cloth sheen, and live `Male`/`Female` skin, `Blue`/`Green`/`Brown` eye, `Short`/`SidePart`/`Bob`/`Afro` hair, and `Full Body` controls), **60+ FPS Multi-Expression Photoreal Personas** (`photoreal_persona.rs`: `Marcus`, `KristaNexus` 12-state keyframe bank, `Elena`, and live Kinect/UVC Official Virtual ID portrait capture via `NativeSensorCopyColorBGRA`), and **Multi-Primitive Textured 52-ARKit `.glb` Importer** (`gltf_pbr.rs`).
+- **WASAPI Multi-Mic Enumeration, Offline `tiny.en` STT Fix & Live VU/Stage HUD (`src/dev_tools/tools/ic_media_ort_bridge.*`, `crates/media-onnx/`, `crates/duplex-engine/`, `crates/avatar-app/`):**
+  - Fixed silent offline STT failure where `faster_whisper` requested uncached `"tiny"` under `HF_HUB_OFFLINE=1`; now probes offline cached models (`"tiny.en"` first) with background pre-warming at launch and visible UI status/error reporting.
+  - Added `WasapiMicGetCount`, `WasapiMicGetNameUtf8`, `WasapiMicGetActiveNameUtf8`, and `WasapiMicOpenDevice` to `bin/ic_media_ort_bridge.dll`, automatically preferring `Microphone Array (Kinect USB Audio)` and skipping `Stereo Mix` while exposing a hot-swappable **Microphone Dropdown**.
+  - Added a live **Mic VU Meter Bar + Adaptive VAD Threshold Line**, color-coded **Pipeline Stage Banner** (`MIC OFF` -> `WARMING STT` -> `LISTENING — SPEAK NOW` -> `HEARING YOU...` -> `TRANSCRIBING` -> `THINKING` -> `SPEAKING`), **Hands-Free VAD + Push-to-Talk (`Hold Space`)** toggle, and 1-click **`Test Voice`** verification.
+- **Verification:** `cargo clippy --workspace --all-targets -- -D warnings` **0 warnings**, **15/15** Rust unit tests passed, GTX 1050 Ti `960x768` CC0 PBR offscreen render verified, live Win32 `launch_native_avatar.bat --window-smoke` rendered **16 live frames** across Studio & `F11` DWM Transparent Overlay, and live zero-disk Piper -> 16 kHz -> offline `faster-whisper` `tiny.en` STT round-trip transcribed cleanly.
+
+
 ## [1.1.0] - 2026-12-29
 
 ### Standalone Native Rust + C++20 Living Avatar (`bin/impression-avatar.exe`, Milestones 1–4) & Baseline Audit Hardening

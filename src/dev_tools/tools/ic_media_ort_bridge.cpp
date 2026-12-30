@@ -18,8 +18,10 @@
 #include <mferror.h>
 #include <mmdeviceapi.h>
 #include <Audioclient.h>
+#include <propsys.h>
 
 #include <algorithm>
+#include <cctype>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -406,11 +408,87 @@ constexpr size_t MAX_MIC_RING_SAMPLES = 16000 * 6; // 6s ring cap
 std::thread g_MicThread;
 std::atomic<bool> g_MicRunning{ false };
 std::atomic<float> g_MicLiveRms{ 0.0f };
+std::string g_ActiveMicNameUtf8;
 
-void WasapiMicWorker(int32_t sampleRate, std::atomic<int>* initResult) {
+// PKEY_Device_FriendlyName = {a45c254e-df1c-4efd-8020-67d146a850e0}, 14
+const PROPERTYKEY kPkeyDeviceFriendlyName = {
+    { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } },
+    14
+};
+
+std::string WideToUtf8Str(const wchar_t* wstr) {
+    if (!wstr || wstr[0] == L'\0') return {};
+    int needed = WideCharToMultiByte(CP_UTF8, 0, wstr, -1, nullptr, 0, nullptr, nullptr);
+    if (needed <= 1) return {};
+    std::string out(static_cast<size_t>(needed - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wstr, -1, out.data(), needed - 1, nullptr, nullptr);
+    return out;
+}
+
+std::string GetImmDeviceFriendlyNameUtf8(IMMDevice* pDevice) {
+    if (!pDevice) return "Unknown Audio Input";
+    IPropertyStore* pProps = nullptr;
+    if (FAILED(pDevice->OpenPropertyStore(STGM_READ, &pProps)) || !pProps) {
+        return "Audio Capture Endpoint";
+    }
+    PROPVARIANT varName;
+    PropVariantInit(&varName);
+    std::string result = "Audio Capture Endpoint";
+    if (SUCCEEDED(pProps->GetValue(kPkeyDeviceFriendlyName, &varName))) {
+        if (varName.vt == VT_LPWSTR && varName.pwszVal) {
+            std::string converted = WideToUtf8Str(varName.pwszVal);
+            if (!converted.empty()) {
+                result = std::move(converted);
+            }
+        }
+    }
+    PropVariantClear(&varName);
+    pProps->Release();
+    return result;
+}
+
+std::string ToLowerAscii(std::string s) {
+    for (char& c : s) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return s;
+}
+
+int PickBestCaptureDeviceIndex(IMMDeviceCollection* pCollection, UINT count) {
+    if (!pCollection || count == 0) return -1;
+    int bestIdx = -1;
+    int bestScore = -9999;
+    for (UINT i = 0; i < count; ++i) {
+        IMMDevice* pDev = nullptr;
+        if (FAILED(pCollection->Item(i, &pDev)) || !pDev) continue;
+        const std::string lower = ToLowerAscii(GetImmDeviceFriendlyNameUtf8(pDev));
+        pDev->Release();
+
+        int score = 10;
+        if (lower.find("stereo mix") != std::string::npos ||
+            lower.find("what u hear") != std::string::npos ||
+            lower.find("loopback") != std::string::npos) {
+            score = -500;
+        } else {
+            if (lower.find("kinect") != std::string::npos) score += 200;
+            if (lower.find("microphone array") != std::string::npos) score += 100;
+            if (lower.find("microphone") != std::string::npos || lower.find("headset") != std::string::npos) {
+                score += 50;
+            }
+        }
+        if (score > bestScore) {
+            bestScore = score;
+            bestIdx = static_cast<int>(i);
+        }
+    }
+    return bestIdx;
+}
+
+void WasapiMicWorker(int32_t deviceIndex, int32_t sampleRate, std::atomic<int>* initResult) {
     HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
     IMMDeviceEnumerator* pEnum = nullptr;
+    IMMDeviceCollection* pCollection = nullptr;
     IMMDevice* pDevice = nullptr;
     IAudioClient* pClient = nullptr;
     IAudioCaptureClient* pCapture = nullptr;
@@ -423,10 +501,29 @@ void WasapiMicWorker(int32_t sampleRate, std::atomic<int>* initResult) {
         reinterpret_cast<void**>(&pEnum)
     );
     if (SUCCEEDED(hr) && pEnum) {
-        hr = pEnum->GetDefaultAudioEndpoint(eCapture, eCommunications, &pDevice);
-        if (FAILED(hr)) {
-            hr = pEnum->GetDefaultAudioEndpoint(eCapture, eConsole, &pDevice);
+        if (SUCCEEDED(pEnum->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, &pCollection)) && pCollection) {
+            UINT count = 0;
+            pCollection->GetCount(&count);
+            int chosen = deviceIndex;
+            if (chosen < 0 || static_cast<UINT>(chosen) >= count) {
+                chosen = PickBestCaptureDeviceIndex(pCollection, count);
+            }
+            if (chosen >= 0 && static_cast<UINT>(chosen) < count) {
+                hr = pCollection->Item(static_cast<UINT>(chosen), &pDevice);
+            }
+            pCollection->Release();
+            pCollection = nullptr;
         }
+        if (!pDevice) {
+            hr = pEnum->GetDefaultAudioEndpoint(eCapture, eCommunications, &pDevice);
+            if (FAILED(hr)) {
+                hr = pEnum->GetDefaultAudioEndpoint(eCapture, eConsole, &pDevice);
+            }
+        }
+    }
+    if (pDevice) {
+        std::lock_guard<std::mutex> rlock(g_MicRingMutex);
+        g_ActiveMicNameUtf8 = GetImmDeviceFriendlyNameUtf8(pDevice);
     }
     if (SUCCEEDED(hr) && pDevice) {
         hr = pDevice->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&pClient));
@@ -1189,6 +1286,83 @@ extern "C" ICMO_API int AudioOutGetStatus(int32_t* outIsPlaying, int32_t* outQue
     return 0;
 }
 
+extern "C" ICMO_API int WasapiMicGetCount(int32_t* outCount) {
+    if (!outCount) return -1;
+    *outCount = 0;
+    ScopedComApartment com;
+    IMMDeviceEnumerator* pEnum = nullptr;
+    HRESULT hr = CoCreateInstance(
+        __uuidof(MMDeviceEnumerator),
+        nullptr,
+        CLSCTX_ALL,
+        __uuidof(IMMDeviceEnumerator),
+        reinterpret_cast<void**>(&pEnum)
+    );
+    if (FAILED(hr) || !pEnum) return static_cast<int>(hr);
+
+    IMMDeviceCollection* pCol = nullptr;
+    hr = pEnum->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, &pCol);
+    if (SUCCEEDED(hr) && pCol) {
+        UINT c = 0;
+        if (SUCCEEDED(pCol->GetCount(&c))) {
+            *outCount = static_cast<int32_t>(c);
+        }
+        pCol->Release();
+    }
+    pEnum->Release();
+    return 0;
+}
+
+extern "C" ICMO_API int WasapiMicGetNameUtf8(int32_t deviceIndex, char* outNameUtf8, int32_t maxBytes) {
+    if (!outNameUtf8 || maxBytes <= 1 || deviceIndex < 0) return -1;
+    outNameUtf8[0] = '\0';
+    ScopedComApartment com;
+
+    IMMDeviceEnumerator* pEnum = nullptr;
+    HRESULT hr = CoCreateInstance(
+        __uuidof(MMDeviceEnumerator),
+        nullptr,
+        CLSCTX_ALL,
+        __uuidof(IMMDeviceEnumerator),
+        reinterpret_cast<void**>(&pEnum)
+    );
+    if (FAILED(hr) || !pEnum) return static_cast<int>(hr);
+
+    IMMDeviceCollection* pCol = nullptr;
+    hr = pEnum->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, &pCol);
+    if (SUCCEEDED(hr) && pCol) {
+        UINT c = 0;
+        pCol->GetCount(&c);
+        if (static_cast<UINT>(deviceIndex) < c) {
+            IMMDevice* pDev = nullptr;
+            if (SUCCEEDED(pCol->Item(static_cast<UINT>(deviceIndex), &pDev)) && pDev) {
+                std::string name = GetImmDeviceFriendlyNameUtf8(pDev);
+                const size_t copyLen = std::min(name.size(), static_cast<size_t>(maxBytes - 1));
+                std::memcpy(outNameUtf8, name.data(), copyLen);
+                outNameUtf8[copyLen] = '\0';
+                pDev->Release();
+                pCol->Release();
+                pEnum->Release();
+                return 0;
+            }
+        }
+        pCol->Release();
+    }
+    pEnum->Release();
+    return -2;
+}
+
+extern "C" ICMO_API int WasapiMicGetActiveNameUtf8(char* outNameUtf8, int32_t maxBytes) {
+    if (!outNameUtf8 || maxBytes <= 1) return -1;
+    std::lock_guard<std::mutex> rlock(g_MicRingMutex);
+    const size_t copyLen = std::min(g_ActiveMicNameUtf8.size(), static_cast<size_t>(maxBytes - 1));
+    if (copyLen > 0) {
+        std::memcpy(outNameUtf8, g_ActiveMicNameUtf8.data(), copyLen);
+    }
+    outNameUtf8[copyLen] = '\0';
+    return 0;
+}
+
 extern "C" ICMO_API void WasapiMicClose(void) {
     std::lock_guard<std::mutex> lock(g_MicLifecycleMutex);
     g_MicRunning.store(false, std::memory_order_release);
@@ -1197,21 +1371,28 @@ extern "C" ICMO_API void WasapiMicClose(void) {
     }
     std::lock_guard<std::mutex> rlock(g_MicRingMutex);
     g_MicRing.clear();
+    g_ActiveMicNameUtf8.clear();
     g_MicLiveRms.store(0.0f, std::memory_order_relaxed);
 }
 
-extern "C" ICMO_API int WasapiMicOpen(int32_t sampleRateHz) {
+extern "C" ICMO_API int WasapiMicOpenDevice(int32_t deviceIndex, int32_t sampleRateHz) {
     const int32_t sr = (sampleRateHz > 0) ? sampleRateHz : 16000;
     std::lock_guard<std::mutex> lock(g_MicLifecycleMutex);
-    if (g_MicRunning.load(std::memory_order_acquire)) return 0;
+    if (g_MicRunning.load(std::memory_order_acquire)) {
+        g_MicRunning.store(false, std::memory_order_release);
+        if (g_MicThread.joinable()) {
+            g_MicThread.join();
+        }
+    }
 
     {
         std::lock_guard<std::mutex> rlock(g_MicRingMutex);
         g_MicRing.clear();
+        g_ActiveMicNameUtf8.clear();
     }
     g_MicRunning.store(true, std::memory_order_release);
     std::atomic<int> initState{ 999 };
-    g_MicThread = std::thread(WasapiMicWorker, sr, &initState);
+    g_MicThread = std::thread(WasapiMicWorker, deviceIndex, sr, &initState);
     while (initState.load(std::memory_order_acquire) == 999) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
@@ -1221,6 +1402,10 @@ extern "C" ICMO_API int WasapiMicOpen(int32_t sampleRateHz) {
         if (g_MicThread.joinable()) g_MicThread.join();
     }
     return rc;
+}
+
+extern "C" ICMO_API int WasapiMicOpen(int32_t sampleRateHz) {
+    return WasapiMicOpenDevice(-1, sampleRateHz);
 }
 
 extern "C" ICMO_API int WasapiMicReadPcm16(int16_t* outSamples, int32_t maxSamples, float* outMicRms) {

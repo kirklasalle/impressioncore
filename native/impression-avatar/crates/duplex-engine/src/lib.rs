@@ -703,6 +703,19 @@ impl StreamingDuplexVad {
         self.carry.clear();
     }
 
+    pub fn is_in_speech(&self) -> bool {
+        self.in_speech
+    }
+
+    pub fn current_threshold(&self, speaker_playing: bool, speaker_rms: f32, hardware_aec_active: bool) -> f32 {
+        let echo_guard = if speaker_playing && !hardware_aec_active {
+            (speaker_rms * 0.85).max(0.032)
+        } else {
+            0.0
+        };
+        (self.noise_floor * 3.1).max(0.014).max(echo_guard)
+    }
+
     pub fn feed_pcm16(
         &mut self,
         samples: &[i16],
@@ -729,16 +742,10 @@ impl StreamingDuplexVad {
                 .sqrt();
 
             if !self.in_speech && !speaker_playing {
-                self.noise_floor = (self.noise_floor * 0.96 + rms * 0.04).clamp(0.003, 0.035);
+                self.noise_floor = (self.noise_floor * 0.96 + rms * 0.04).clamp(0.0025, 0.035);
             }
 
-            // Require clear vocal prominence above speaker bleed when non-AEC mic is used
-            let echo_guard = if speaker_playing && !hardware_aec_active {
-                (speaker_rms * 0.85).max(0.032)
-            } else {
-                0.0
-            };
-            let threshold = (self.noise_floor * 3.1).max(0.016).max(echo_guard);
+            let threshold = self.current_threshold(speaker_playing, speaker_rms, hardware_aec_active);
             let is_voiced = rms >= threshold;
 
             if !self.in_speech {
@@ -787,19 +794,58 @@ impl StreamingDuplexVad {
 }
 
 const WHISPER_STDIO_SCRIPT: &str = r#"
-import sys, json, base64, numpy as np
-from faster_whisper import WhisperModel
-model = WhisperModel("tiny", device="cpu", compute_type="int8")
-print(json.dumps({"ready": True}), flush=True)
+import os, sys, json, base64, numpy as np
+try:
+    from faster_whisper import WhisperModel
+except Exception as exc:
+    print(json.dumps({"ready": False, "error": f"faster_whisper import failed: {exc}"}), flush=True)
+    sys.exit(1)
+
+model = None
+chosen_name = None
+last_err = ""
+
+# 1. Probe offline cached models first (tiny.en is cached on Kirk's workstation!)
+os.environ["HF_HUB_OFFLINE"] = "1"
+for candidate in ["tiny.en", "base.en", "tiny", "base", "small.en"]:
+    try:
+        model = WhisperModel(candidate, device="cpu", compute_type="int8", local_files_only=True)
+        chosen_name = candidate
+        break
+    except Exception as exc:
+        last_err = str(exc)
+
+# 2. Online fallback if no local snapshot was cached yet
+if model is None:
+    os.environ.pop("HF_HUB_OFFLINE", None)
+    for candidate in ["tiny.en", "tiny"]:
+        try:
+            model = WhisperModel(candidate, device="cpu", compute_type="int8")
+            chosen_name = candidate
+            break
+        except Exception as exc:
+            last_err = str(exc)
+
+if model is None:
+    print(json.dumps({"ready": False, "error": f"Whisper model load failed: {last_err[:160]}"}), flush=True)
+    sys.exit(1)
+
+print(json.dumps({"ready": True, "model": chosen_name}), flush=True)
 for line in sys.stdin:
     line = line.strip()
     if not line:
         continue
-    req = json.loads(line)
-    pcm = np.frombuffer(base64.b64decode(req["pcm_b64"]), dtype=np.int16).astype(np.float32) / 32768.0
-    segs, _ = model.transcribe(pcm, beam_size=1, vad_filter=False, language="en")
-    text = " ".join(s.text for s in segs).strip()
-    print(json.dumps({"text": text}), flush=True)
+    try:
+        req = json.loads(line)
+        if req.get("ping"):
+            print(json.dumps({"pong": True, "model": chosen_name}), flush=True)
+            continue
+        pcm = np.frombuffer(base64.b64decode(req["pcm_b64"]), dtype=np.int16).astype(np.float32) / 32768.0
+        segs, _ = model.transcribe(pcm, beam_size=1, vad_filter=False, language="en")
+        text = " ".join(s.text for s in segs).strip()
+        print(json.dumps({"text": text, "model": chosen_name}), flush=True)
+    except Exception as exc:
+        print(json.dumps({"text": "", "error": str(exc)[:160]}), flush=True)
 "#;
 
 fn b64_encode(bytes: &[u8]) -> String {
@@ -830,9 +876,42 @@ fn b64_encode(bytes: &[u8]) -> String {
 // 7. HIGH-LEVEL FULL-DUPLEX ORCHESTRATOR FOR `impression-avatar.exe`
 // ============================================================================
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceCaptureMode {
+    HandsFreeVad,
+    PushToTalk,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoicePipelineStage {
+    MicOff,
+    WarmingStt,
+    ListeningReady,
+    HearingSpeech,
+    Transcribing,
+    ThinkingLlm,
+    SpeakingTts,
+}
+
+impl VoicePipelineStage {
+    pub fn badge_label(self) -> &'static str {
+        match self {
+            Self::MicOff => "MIC OFF",
+            Self::WarmingStt => "WARMING STT (tiny.en)...",
+            Self::ListeningReady => "LISTENING — SPEAK NOW",
+            Self::HearingSpeech => "HEARING YOU...",
+            Self::Transcribing => "TRANSCRIBING SPEECH...",
+            Self::ThinkingLlm => "THINKING (Qwen3-1.7B)...",
+            Self::SpeakingTts => "SPEAKING (Piper WASAPI)",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum DuplexUiEvent {
     LlmStatus(String),
+    SttStatus { ready: bool, label: String },
+    SttEmptyUtterance,
     UserTranscript(String),
     AssistantTurnStart { turn_id: u64 },
     AssistantDelta { turn_id: u64, delta: String },
@@ -841,6 +920,11 @@ pub enum DuplexUiEvent {
     BargeIn { reason: String },
     ToolNotice(String),
     Error(String),
+}
+
+enum SttWorkerCmd {
+    Warmup,
+    Transcribe(Vec<i16>),
 }
 
 pub struct DuplexOrchestrator {
@@ -853,11 +937,21 @@ pub struct DuplexOrchestrator {
     history: Arc<Mutex<Vec<(String, String)>>>,
     ui_tx: mpsc::Sender<DuplexUiEvent>,
     ui_rx: mpsc::Receiver<DuplexUiEvent>,
-    stt_tx: Option<mpsc::Sender<Vec<i16>>>,
+    stt_tx: Option<mpsc::Sender<SttWorkerCmd>>,
     pub viseme_clock: LiveVisemeClock,
     vad: StreamingDuplexVad,
+    ptt_buffer: Vec<i16>,
+    pub capture_mode: VoiceCaptureMode,
+    pub ptt_held: bool,
+    pub selected_mic_index: i32,
+    pub active_mic_name: String,
+    pub stt_ready: bool,
+    pub stt_status_label: String,
+    pub transcribing_in_flight: bool,
+    pub llm_thinking_in_flight: bool,
     pub duplex_mic_enabled: bool,
     pub live_mic_rms: f32,
+    pub smoothed_vu_rms: f32,
     pub live_speaker_rms: f32,
     pub speaker_playing: bool,
 }
@@ -882,7 +976,17 @@ impl DuplexOrchestrator {
             .map(Arc::new)
         });
 
+        let selected_mic_index = media_bridge
+            .as_ref()
+            .map(|mb| mb.preferred_wasapi_mic_index())
+            .unwrap_or(-1);
+
         let stt_tx = Self::spawn_optional_whisper_worker(&repo_root, ui_tx.clone());
+        let stt_status_label = if stt_tx.is_some() {
+            "STANDBY (faster-whisper tiny.en)".to_string()
+        } else {
+            "UNAVAILABLE (Python 3.10 not found)".to_string()
+        };
 
         Self {
             repo_root,
@@ -897,8 +1001,18 @@ impl DuplexOrchestrator {
             stt_tx,
             viseme_clock: LiveVisemeClock::default(),
             vad: StreamingDuplexVad::default(),
+            ptt_buffer: Vec::with_capacity(16_000 * 10),
+            capture_mode: VoiceCaptureMode::HandsFreeVad,
+            ptt_held: false,
+            selected_mic_index,
+            active_mic_name: String::new(),
+            stt_ready: false,
+            stt_status_label,
+            transcribing_in_flight: false,
+            llm_thinking_in_flight: false,
             duplex_mic_enabled: false,
             live_mic_rms: 0.0,
+            smoothed_vu_rms: 0.0,
             live_speaker_rms: 0.0,
             speaker_playing: false,
         }
@@ -907,44 +1021,80 @@ impl DuplexOrchestrator {
     fn spawn_optional_whisper_worker(
         repo_root: &Path,
         ui_tx: mpsc::Sender<DuplexUiEvent>,
-    ) -> Option<mpsc::Sender<Vec<i16>>> {
+    ) -> Option<mpsc::Sender<SttWorkerCmd>> {
         let py_candidates = [
             repo_root.join(".venv310").join("Scripts").join("python.exe"),
             PathBuf::from(r"G:\Program Files\Python310\python.exe"),
         ];
         let py_exe = py_candidates.into_iter().find(|p| p.is_file())?;
 
-        let (tx, rx) = mpsc::channel::<Vec<i16>>();
+        let (tx, rx) = mpsc::channel::<SttWorkerCmd>();
         thread::Builder::new()
             .name("duplex-whisper-stt".to_string())
             .spawn(move || {
                 let mut child_opt: Option<(Child, ChildStdin, BufReader<std::process::ChildStdout>)> =
                     None;
 
-                while let Ok(samples) = rx.recv() {
+                while let Ok(cmd) = rx.recv() {
                     if child_opt.is_none() {
-                        if let Ok(mut c) = Command::new(&py_exe)
+                        let _ = ui_tx.send(DuplexUiEvent::SttStatus {
+                            ready: false,
+                            label: "Warming faster-whisper (CPU int8)...".to_string(),
+                        });
+                        match Command::new(&py_exe)
                             .args(["-u", "-c", WHISPER_STDIO_SCRIPT])
-                            .env("HF_HUB_OFFLINE", "1")
                             .stdin(Stdio::piped())
                             .stdout(Stdio::piped())
                             .stderr(Stdio::null())
                             .creation_flags(CREATE_NO_WINDOW)
                             .spawn()
                         {
-                            if let (Some(sin), Some(sout)) = (c.stdin.take(), c.stdout.take()) {
-                                let mut rdr = BufReader::new(sout);
-                                let mut ready_line = String::new();
-                                if rdr.read_line(&mut ready_line).is_ok()
-                                    && ready_line.contains("ready")
-                                {
-                                    child_opt = Some((c, sin, rdr));
-                                } else {
-                                    let _ = c.kill();
+                            Ok(mut c) => {
+                                if let (Some(sin), Some(sout)) = (c.stdin.take(), c.stdout.take()) {
+                                    let mut rdr = BufReader::new(sout);
+                                    let mut ready_line = String::new();
+                                    if rdr.read_line(&mut ready_line).is_ok() {
+                                        if let Ok(v) = serde_json::from_str::<Value>(ready_line.trim()) {
+                                            if v.get("ready").and_then(Value::as_bool) == Some(true) {
+                                                let mname = v
+                                                    .get("model")
+                                                    .and_then(Value::as_str)
+                                                    .unwrap_or("tiny.en");
+                                                let _ = ui_tx.send(DuplexUiEvent::SttStatus {
+                                                    ready: true,
+                                                    label: format!("READY (faster-whisper {mname} · 0 MiB VRAM)"),
+                                                });
+                                                child_opt = Some((c, sin, rdr));
+                                            } else {
+                                                let err = v
+                                                    .get("error")
+                                                    .and_then(Value::as_str)
+                                                    .unwrap_or("Whisper startup failed");
+                                                let _ = ui_tx.send(DuplexUiEvent::Error(err.to_string()));
+                                                let _ = ui_tx.send(DuplexUiEvent::SttStatus {
+                                                    ready: false,
+                                                    label: format!("ERROR: {err}"),
+                                                });
+                                                let _ = c.kill();
+                                            }
+                                        }
+                                    } else {
+                                        let _ = c.kill();
+                                    }
                                 }
+                            }
+                            Err(e) => {
+                                let _ = ui_tx.send(DuplexUiEvent::Error(format!(
+                                    "Failed spawning Whisper Python worker: {e}"
+                                )));
                             }
                         }
                     }
+
+                    let samples = match cmd {
+                        SttWorkerCmd::Warmup => continue,
+                        SttWorkerCmd::Transcribe(s) => s,
+                    };
 
                     if let Some((_c, sin, rdr)) = child_opt.as_mut() {
                         let mut raw_bytes = Vec::with_capacity(samples.len() * 2);
@@ -956,17 +1106,28 @@ impl DuplexOrchestrator {
                             let mut resp_line = String::new();
                             if rdr.read_line(&mut resp_line).is_ok() {
                                 if let Ok(v) = serde_json::from_str::<Value>(resp_line.trim()) {
-                                    if let Some(txt) = v.get("text").and_then(Value::as_str) {
-                                        let trimmed = txt.trim();
-                                        if trimmed.len() >= 2 {
-                                            let _ = ui_tx.send(DuplexUiEvent::UserTranscript(
-                                                trimmed.to_string(),
-                                            ));
-                                        }
+                                    if let Some(err) = v.get("error").and_then(Value::as_str) {
+                                        let _ = ui_tx.send(DuplexUiEvent::Error(format!(
+                                            "STT error: {err}"
+                                        )));
+                                    }
+                                    let txt = v
+                                        .get("text")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .trim();
+                                    if txt.len() >= 2 {
+                                        let _ = ui_tx.send(DuplexUiEvent::UserTranscript(
+                                            txt.to_string(),
+                                        ));
+                                    } else {
+                                        let _ = ui_tx.send(DuplexUiEvent::SttEmptyUtterance);
                                     }
                                 }
                             }
                         }
+                    } else {
+                        let _ = ui_tx.send(DuplexUiEvent::SttEmptyUtterance);
                     }
                 }
                 if let Some((mut c, _, _)) = child_opt {
@@ -977,6 +1138,12 @@ impl DuplexOrchestrator {
         Some(tx)
     }
 
+    pub fn warmup_whisper_async(&self) {
+        if let Some(ref tx) = self.stt_tx {
+            let _ = tx.send(SttWorkerCmd::Warmup);
+        }
+    }
+
     pub fn piper_voice_label(&self) -> String {
         self.piper
             .as_ref()
@@ -984,27 +1151,105 @@ impl DuplexOrchestrator {
             .unwrap_or_else(|| "unavailable".to_string())
     }
 
-    pub fn set_duplex_mic_enabled(&mut self, enabled: bool, using_kinect_aec: bool) -> Result<(), String> {
-        if enabled == self.duplex_mic_enabled {
-            return Ok(());
+    pub fn speak_direct_test_phrase(&mut self, phrase: &str) {
+        let clean = phrase.trim();
+        if clean.is_empty() {
+            return;
         }
+        let epoch = self.active_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Some(ref mb) = self.media_bridge {
+            mb.audio_out_flush_barge_in();
+        }
+        self.viseme_clock.flush();
+        if let Some(ref p) = self.piper {
+            if let Err(e) = p.synthesize_clause(clean, epoch) {
+                let _ = self.ui_tx.send(DuplexUiEvent::Error(e));
+                return;
+            }
+            let _ = self.ui_tx.send(DuplexUiEvent::ClauseSpoken {
+                turn_id: epoch,
+                clause: clean.to_string(),
+            });
+        }
+    }
+
+    pub fn current_vad_threshold(&self, hardware_aec: bool) -> f32 {
+        self.vad
+            .current_threshold(self.speaker_playing, self.live_speaker_rms, hardware_aec)
+    }
+
+    pub fn pipeline_stage(&self) -> VoicePipelineStage {
+        if self.speaker_playing {
+            VoicePipelineStage::SpeakingTts
+        } else if self.llm_thinking_in_flight {
+            VoicePipelineStage::ThinkingLlm
+        } else if self.transcribing_in_flight {
+            VoicePipelineStage::Transcribing
+        } else if !self.duplex_mic_enabled {
+            VoicePipelineStage::MicOff
+        } else if !self.stt_ready {
+            VoicePipelineStage::WarmingStt
+        } else if self.ptt_held || self.vad.is_in_speech() {
+            VoicePipelineStage::HearingSpeech
+        } else {
+            VoicePipelineStage::ListeningReady
+        }
+    }
+
+    pub fn set_duplex_mic_enabled(
+        &mut self,
+        enabled: bool,
+        device_index: i32,
+        job_guard: &Win32KillOnCloseJob,
+    ) -> Result<(), String> {
         self.vad.reset();
+        self.ptt_buffer.clear();
+        self.ptt_held = false;
+        self.selected_mic_index = device_index;
+
         if enabled {
-            if !using_kinect_aec {
-                if let Some(ref mb) = self.media_bridge {
-                    mb.wasapi_mic_open(16_000)
-                        .map_err(|rc| format!("WASAPI mic open failed (0x{:08X})", rc as u32))?;
-                }
+            if let Some(ref mb) = self.media_bridge {
+                mb.wasapi_mic_open_device(device_index, 16_000)
+                    .map_err(|rc| format!("WASAPI mic open failed (0x{:08X})", rc as u32))?;
+                self.active_mic_name = mb.wasapi_active_mic_name();
             }
             self.duplex_mic_enabled = true;
+            // Eagerly warm both faster-whisper tiny.en (CPU) and llama-server (CUDA) so spoken turns respond fast!
+            self.warmup_whisper_async();
+            self.ensure_llama_server_async(job_guard);
         } else {
             if let Some(ref mb) = self.media_bridge {
                 mb.wasapi_mic_close();
             }
             self.duplex_mic_enabled = false;
+            self.active_mic_name.clear();
             self.live_mic_rms = 0.0;
+            self.smoothed_vu_rms = 0.0;
         }
         Ok(())
+    }
+
+    pub fn set_ptt_held(&mut self, held: bool) {
+        if self.capture_mode != VoiceCaptureMode::PushToTalk || !self.duplex_mic_enabled {
+            self.ptt_held = false;
+            return;
+        }
+        if held && !self.ptt_held {
+            self.ptt_held = true;
+            self.ptt_buffer.clear();
+            if self.speaker_playing {
+                self.trigger_barge_in("push_to_talk_pressed");
+            }
+        } else if !held && self.ptt_held {
+            self.ptt_held = false;
+            let completed = std::mem::take(&mut self.ptt_buffer);
+            if completed.len() >= 3_200 {
+                if let Some(ref tx) = self.stt_tx {
+                    self.transcribing_in_flight = true;
+                    let _ = tx.send(SttWorkerCmd::Transcribe(completed));
+                }
+            }
+        }
     }
 
     /// Immediate `<2 ms` Full-Duplex Barge-In: aborts active LLM SSE stream, drops in-flight Piper PCM, flushes WASAPI speaker buffer, and resets visemes.
@@ -1015,6 +1260,7 @@ impl DuplexOrchestrator {
         }
         self.viseme_clock.flush();
         self.speaker_playing = false;
+        self.llm_thinking_in_flight = false;
         self.live_speaker_rms = 0.0;
         let _ = self.ui_tx.send(DuplexUiEvent::BargeIn {
             reason: reason.to_string(),
@@ -1023,9 +1269,22 @@ impl DuplexOrchestrator {
 
     pub fn ingest_mic_pcm16(&mut self, pcm16: &[i16], mic_rms: f32, hardware_aec: bool) {
         self.live_mic_rms = mic_rms;
+        if mic_rms > self.smoothed_vu_rms {
+            self.smoothed_vu_rms = self.smoothed_vu_rms * 0.30 + mic_rms * 0.70;
+        } else {
+            self.smoothed_vu_rms = (self.smoothed_vu_rms * 0.90 + mic_rms * 0.10).max(mic_rms);
+        }
         if !self.duplex_mic_enabled || pcm16.is_empty() {
             return;
         }
+
+        if self.capture_mode == VoiceCaptureMode::PushToTalk {
+            if self.ptt_held && self.ptt_buffer.len() < 16_000 * 25 {
+                self.ptt_buffer.extend_from_slice(pcm16);
+            }
+            return;
+        }
+
         let outcomes = self.vad.feed_pcm16(
             pcm16,
             self.speaker_playing,
@@ -1041,7 +1300,8 @@ impl DuplexOrchestrator {
                 }
                 VadOutcome::UtteranceComplete(utterance) => {
                     if let Some(ref tx) = self.stt_tx {
-                        let _ = tx.send(utterance);
+                        self.transcribing_in_flight = true;
+                        let _ = tx.send(SttWorkerCmd::Transcribe(utterance));
                     }
                 }
             }
@@ -1139,6 +1399,7 @@ impl DuplexOrchestrator {
             mb.audio_out_flush_barge_in();
         }
         self.viseme_clock.flush();
+        self.llm_thinking_in_flight = true;
 
         if !is_llama_server_healthy() {
             self.ensure_llama_server_async(job_guard);
@@ -1329,10 +1590,37 @@ impl DuplexOrchestrator {
     pub fn poll_frame_step(&mut self, dt_s: f32) -> (Vec<DuplexUiEvent>, &'static str, f32, bool) {
         let mut events = Vec::new();
         while let Ok(ev) = self.ui_rx.try_recv() {
-            if let DuplexUiEvent::ClauseSpoken { ref clause, .. } = ev {
-                self.viseme_clock.push_clause(clause);
+            match &ev {
+                DuplexUiEvent::SttStatus { ready, label } => {
+                    self.stt_ready = *ready;
+                    self.stt_status_label = label.clone();
+                }
+                DuplexUiEvent::SttEmptyUtterance => {
+                    self.transcribing_in_flight = false;
+                }
+                DuplexUiEvent::UserTranscript(_) => {
+                    self.transcribing_in_flight = false;
+                }
+                DuplexUiEvent::AssistantDelta { .. } => {
+                    self.llm_thinking_in_flight = false;
+                }
+                DuplexUiEvent::ClauseSpoken { clause, .. } => {
+                    self.llm_thinking_in_flight = false;
+                    self.viseme_clock.push_clause(clause);
+                }
+                DuplexUiEvent::TurnComplete { .. } | DuplexUiEvent::Error(_) => {
+                    self.llm_thinking_in_flight = false;
+                }
+                _ => {}
             }
             events.push(ev);
+        }
+
+        // Gentle visual VU decay on frames between 10ms WASAPI capture packets
+        if self.duplex_mic_enabled {
+            self.smoothed_vu_rms *= (1.0 - dt_s * 5.5).clamp(0.75, 0.995);
+        } else {
+            self.smoothed_vu_rms = 0.0;
         }
 
         if let Some(ref mb) = self.media_bridge {

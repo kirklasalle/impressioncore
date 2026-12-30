@@ -14,10 +14,13 @@ cd d:\Projects\impressioncore
 ```
 *(Note: make sure there is no space before `.bat`.)*
 
-- **Sensors Stay OFF Until Explicit Consent:** Passive inventory lists your connected Xbox 360 Kinect v1 and any UVC RGB webcams in `STANDBY` at boot. Click **Start Selected Camera** or **Start Full-Duplex Mic** inside the Studio Dock when ready.
-- **Dual Avatar Modes:** Toggle live between **Mode A (`3D Twin` `.glb`/`.vrm` + procedural ARKit-52 + `TrueGaze` rig)** and **Mode B (`Official Virtual ID` 32x32 3D UV-textured likeness mesh)**.
-- **Dual Window Modes (`F11`):** Press **`F11`** (or click **Overlay (`F11`)**) anytime to switch seamlessly between the **Desktop Studio Window** and the **Borderless DWM Transparent Desktop Companion Overlay** (drag the floating pill or press `F11` to return to Studio).
-- **Zero-Disk Full-Duplex Voice + CUDA `Qwen3-1.7B`:** Click **Warm LLM (8081)** or type/speak directly — `piper.exe --output_raw` streams `22,050 Hz` PCM16 straight into Win32 WASAPI shared-mode speaker playback with `< 2 ms` hardware barge-in flush (`AudioOutFlushBargeIn`), RMS-locked viseme lip-sync, `SAFE_LLM_NEXUS_COMMANDS` sandbox, and `.mcp` JSON-RPC 2.0 tool execution.
+- **Sensors Stay OFF Until Explicit Consent:** Passive inventory lists your connected Xbox 360 Kinect v1, UVC RGB webcams, and WASAPI microphones in `STANDBY` at boot (`faster-whisper tiny.en` pre-warms silently on CPU with `0 MiB` VRAM). Click **Xbox 360 Kinect v1** / **UVC** or **Start Full-Duplex Mic** inside the Studio Dock when ready.
+- **Cinema PBR Dual Avatar Engine (Powered by OpenAvatarStudio):**
+  - **Mode A (`CC0 3D Human PBR`):** Boots directly into the **163-Bone + 60-FACS CC0 MakeHuman PBR+SSS** character (customize `Male`/`Female` scanned skin, `Blue`/`Green`/`Brown` eyes, `Short`/`Side Part`/`Bob`/`Afro` hair, `Full Body`, drag to orbit, scroll to zoom, or load any textured 52-ARKit `.glb` such as `avatar-arkit52.glb`).
+  - **Mode B (`Photoreal / Virtual ID`):** Switch in 1 click between **60 FPS Multi-Expression Photoreal Personas** (`Marcus`, `KristaNexus` 12-state bank, `Elena`) or click **Capture Live Kinect / Camera Virtual ID Portrait** to animate your own face at 60+ FPS.
+- **Dual Window Modes (`F11`):** Press **`F11`** anytime to toggle between the **Desktop Studio Window** and the **Borderless DWM Transparent Desktop Companion Overlay** (drag anywhere on your desktop; press `F11` or `Esc` to return).
+- **Zero-Disk Full-Duplex Voice + Live VU Meter + CUDA `Qwen3-1.7B`:**
+  - Auto-selects **`Microphone Array (Kinect USB Audio)`** (skipping `Stereo Mix`) with a hot-swappable **Mic Dropdown**, **Hands-Free VAD** or **Push-to-Talk (`Hold Space`)**, a **Live Green VU Meter Bar + Amber VAD Threshold Line**, color-coded stage badges (`LISTENING — SPEAK NOW` -> `HEARING YOU...` -> `TRANSCRIBING` -> `THINKING` -> `SPEAKING`), and a 1-click **`Test Voice`** button.
 - **CLI Diagnostics:**
   - `.\launch_native_avatar.bat --probe --headless-gpu-smoke` — Headless hardware, DLL, ONNX, Piper, and Vulkan offscreen render check.
   - `.\launch_native_avatar.bat --window-smoke` — Automated Win32 `OleInitialize` + `wgpu` + `egui` Studio <-> `F11` DWM Transparent Overlay verification.

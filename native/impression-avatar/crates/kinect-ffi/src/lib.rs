@@ -204,6 +204,8 @@ type FnNativeSensorOpen = unsafe extern "C" fn(i32, i32, *const u16) -> c_int;
 type FnNativeSensorClose = unsafe extern "C" fn();
 type FnNativeSensorIsOpen = unsafe extern "C" fn() -> c_int;
 type FnNativeSensorPollFrame = unsafe extern "C" fn(*mut KinectNativeFrameV3) -> c_int;
+type FnNativeSensorCopyColorBgra =
+    unsafe extern "C" fn(*mut u8, i32, *mut i32, *mut i32) -> c_int;
 type FnReadAudioSamplesPcm16 =
     unsafe extern "C" fn(*mut i16, i32, *mut f64, *mut f64, *mut f64) -> c_int;
 type FnSetBeamAngle = unsafe extern "C" fn(f64) -> c_int;
@@ -218,6 +220,7 @@ pub struct KinectBridgeV3 {
     fn_close: FnNativeSensorClose,
     fn_is_open: FnNativeSensorIsOpen,
     fn_poll_frame: FnNativeSensorPollFrame,
+    fn_copy_color: FnNativeSensorCopyColorBgra,
     fn_read_pcm16: FnReadAudioSamplesPcm16,
     fn_set_beam: FnSetBeamAngle,
 }
@@ -270,6 +273,7 @@ impl KinectBridgeV3 {
                     fn_close: Self::load_sym(module, b"NativeSensorClose\0")?,
                     fn_is_open: Self::load_sym(module, b"NativeSensorIsOpen\0")?,
                     fn_poll_frame: Self::load_sym(module, b"NativeSensorPollFrame\0")?,
+                    fn_copy_color: Self::load_sym(module, b"NativeSensorCopyColorBGRA\0")?,
                     fn_read_pcm16: Self::load_sym(module, b"ReadAudioSamplesPCM16\0")?,
                     fn_set_beam: Self::load_sym(module, b"SetBeamAngle\0")?,
                 })
@@ -337,6 +341,24 @@ impl KinectBridgeV3 {
         let rc = unsafe { (self.fn_poll_frame)(&mut frame) };
         if rc == 0 {
             Ok(frame)
+        } else {
+            Err(rc)
+        }
+    }
+
+    pub fn copy_color_bgra(&self, out_bgra: &mut [u8]) -> Result<(u32, u32), i32> {
+        let mut w = 0i32;
+        let mut h = 0i32;
+        let rc = unsafe {
+            (self.fn_copy_color)(
+                out_bgra.as_mut_ptr(),
+                out_bgra.len().min(i32::MAX as usize) as i32,
+                &mut w,
+                &mut h,
+            )
+        };
+        if rc > 0 && w > 0 && h > 0 {
+            Ok((w as u32, h as u32))
         } else {
             Err(rc)
         }

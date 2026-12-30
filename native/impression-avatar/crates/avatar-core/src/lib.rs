@@ -154,6 +154,33 @@ impl ArkIt52Weights {
         ARKIT_52_NAMES.iter().position(|n| *n == name)
     }
 
+    pub fn index_of_fuzzy(raw: &str) -> Option<usize> {
+        if let Some(exact) = Self::index_of(raw) {
+            return Some(exact);
+        }
+        let norm = |s: &str| -> String {
+            let mut clean: String = s
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            if clean.ends_with('l')
+                && (s.ends_with("_L") || s.ends_with("_l") || s.ends_with(".L") || s.ends_with("-L"))
+            {
+                clean.pop();
+                clean.push_str("left");
+            } else if clean.ends_with('r')
+                && (s.ends_with("_R") || s.ends_with("_r") || s.ends_with(".R") || s.ends_with("-R"))
+            {
+                clean.pop();
+                clean.push_str("right");
+            }
+            clean
+        };
+        let target = norm(raw);
+        ARKIT_52_NAMES.iter().position(|n| norm(n) == target)
+    }
+
     pub fn get(&self, name: &str) -> f32 {
         Self::index_of(name).map(|i| self.weights[i]).unwrap_or(0.0)
     }

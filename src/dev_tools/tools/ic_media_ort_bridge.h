@@ -86,6 +86,10 @@ ICMO_API void AudioOutFlushBargeIn(void);
 ICMO_API int AudioOutGetStatus(int32_t* outIsPlaying, int32_t* outQueuedMs, float* outSpeakerRms);
 ICMO_API void AudioOutClose(void);
 
+ICMO_API int WasapiMicGetCount(int32_t* outCount);
+ICMO_API int WasapiMicGetNameUtf8(int32_t deviceIndex, char* outNameUtf8, int32_t maxBytes);
+ICMO_API int WasapiMicGetActiveNameUtf8(char* outNameUtf8, int32_t maxBytes);
+ICMO_API int WasapiMicOpenDevice(int32_t deviceIndex, int32_t sampleRateHz);
 ICMO_API int WasapiMicOpen(int32_t sampleRateHz);
 ICMO_API int WasapiMicReadPcm16(int16_t* outSamples, int32_t maxSamples, float* outMicRms);
 ICMO_API void WasapiMicClose(void);

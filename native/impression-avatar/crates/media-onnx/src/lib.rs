@@ -202,6 +202,10 @@ type FnAudioOutFlushBargeIn = unsafe extern "C" fn();
 type FnAudioOutGetStatus = unsafe extern "C" fn(*mut i32, *mut i32, *mut f32) -> c_int;
 type FnAudioOutClose = unsafe extern "C" fn();
 
+type FnWasapiMicGetCount = unsafe extern "C" fn(*mut i32) -> c_int;
+type FnWasapiMicGetNameUtf8 = unsafe extern "C" fn(i32, *mut c_char, i32) -> c_int;
+type FnWasapiMicGetActiveNameUtf8 = unsafe extern "C" fn(*mut c_char, i32) -> c_int;
+type FnWasapiMicOpenDevice = unsafe extern "C" fn(i32, i32) -> c_int;
 type FnWasapiMicOpen = unsafe extern "C" fn(i32) -> c_int;
 type FnWasapiMicReadPcm16 = unsafe extern "C" fn(*mut i16, i32, *mut f32) -> c_int;
 type FnWasapiMicClose = unsafe extern "C" fn();
@@ -226,6 +230,10 @@ pub struct MediaOrtBridge {
     fn_audio_flush: FnAudioOutFlushBargeIn,
     fn_audio_status: FnAudioOutGetStatus,
     fn_audio_close: FnAudioOutClose,
+    fn_mic_count: FnWasapiMicGetCount,
+    fn_mic_name: FnWasapiMicGetNameUtf8,
+    fn_mic_active_name: FnWasapiMicGetActiveNameUtf8,
+    fn_mic_open_dev: FnWasapiMicOpenDevice,
     fn_mic_open: FnWasapiMicOpen,
     fn_mic_read: FnWasapiMicReadPcm16,
     fn_mic_close: FnWasapiMicClose,
@@ -275,6 +283,10 @@ impl MediaOrtBridge {
                     fn_audio_flush: Self::sym(module, b"AudioOutFlushBargeIn\0")?,
                     fn_audio_status: Self::sym(module, b"AudioOutGetStatus\0")?,
                     fn_audio_close: Self::sym(module, b"AudioOutClose\0")?,
+                    fn_mic_count: Self::sym(module, b"WasapiMicGetCount\0")?,
+                    fn_mic_name: Self::sym(module, b"WasapiMicGetNameUtf8\0")?,
+                    fn_mic_active_name: Self::sym(module, b"WasapiMicGetActiveNameUtf8\0")?,
+                    fn_mic_open_dev: Self::sym(module, b"WasapiMicOpenDevice\0")?,
                     fn_mic_open: Self::sym(module, b"WasapiMicOpen\0")?,
                     fn_mic_read: Self::sym(module, b"WasapiMicReadPcm16\0")?,
                     fn_mic_close: Self::sym(module, b"WasapiMicClose\0")?,
@@ -451,6 +463,83 @@ impl MediaOrtBridge {
     pub fn audio_out_close(&self) {
         unsafe {
             (self.fn_audio_close)();
+        }
+    }
+
+    pub fn enumerate_wasapi_mics(&self) -> Vec<(i32, String)> {
+        let mut count: i32 = 0;
+        let rc = unsafe { (self.fn_mic_count)(&mut count) };
+        if rc != 0 || count <= 0 {
+            return Vec::new();
+        }
+        let mut list = Vec::with_capacity(count as usize);
+        for idx in 0..count {
+            let mut buf = [0u8; 256];
+            let ok = unsafe {
+                (self.fn_mic_name)(idx, buf.as_mut_ptr().cast::<c_char>(), buf.len() as i32)
+            };
+            let name = if ok == 0 {
+                let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                String::from_utf8_lossy(&buf[..nul]).into_owned()
+            } else {
+                format!("Microphone #{idx}")
+            };
+            list.push((idx, name));
+        }
+        list
+    }
+
+    pub fn preferred_wasapi_mic_index(&self) -> i32 {
+        let mics = self.enumerate_wasapi_mics();
+        let mut best_idx = -1i32;
+        let mut best_score = -9999i32;
+        for (idx, name) in mics {
+            let low = name.to_ascii_lowercase();
+            let score = if low.contains("stereo mix")
+                || low.contains("what u hear")
+                || low.contains("loopback")
+            {
+                -500
+            } else {
+                let mut s = 10;
+                if low.contains("kinect") {
+                    s += 200;
+                }
+                if low.contains("microphone array") {
+                    s += 100;
+                }
+                if low.contains("microphone") || low.contains("headset") {
+                    s += 50;
+                }
+                s
+            };
+            if score > best_score {
+                best_score = score;
+                best_idx = idx;
+            }
+        }
+        best_idx
+    }
+
+    pub fn wasapi_active_mic_name(&self) -> String {
+        let mut buf = [0u8; 256];
+        let ok = unsafe {
+            (self.fn_mic_active_name)(buf.as_mut_ptr().cast::<c_char>(), buf.len() as i32)
+        };
+        if ok == 0 {
+            let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            String::from_utf8_lossy(&buf[..nul]).into_owned()
+        } else {
+            String::new()
+        }
+    }
+
+    pub fn wasapi_mic_open_device(&self, device_index: i32, sample_rate_hz: i32) -> Result<(), i32> {
+        let rc = unsafe { (self.fn_mic_open_dev)(device_index, sample_rate_hz) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(rc)
         }
     }
 
@@ -881,13 +970,14 @@ pub struct UnifiedSensorBus {
     active: SensorSelection,
     pub kinect_count: i32,
     pub uvc_cameras: Vec<(i32, String)>,
+    pub wasapi_mics: Vec<(i32, String)>,
     uvc_frame_buf: Vec<u8>,
     pub latest_rgb_frame: Option<(u32, u32, Vec<u8>)>,
     pub latest_face_bbox: Option<[i32; 4]>,
 }
 
 impl UnifiedSensorBus {
-    /// Passively discover Kinect v1 and UVC webcams WITHOUT opening any camera/mic streams.
+    /// Passively discover Kinect v1, UVC webcams, and WASAPI mics WITHOUT opening any streams.
     pub fn discover_passive(repo_root: &Path) -> Self {
         let kinect_dll = repo_root.join("bin").join("kinect_bridge_enhanced.dll");
         let media_dll = repo_root.join("bin").join("ic_media_ort_bridge.dll");
@@ -903,6 +993,10 @@ impl UnifiedSensorBus {
             .as_ref()
             .map(|m| m.enumerate_uvc_cameras())
             .unwrap_or_default();
+        let wasapi_mics = media_bridge
+            .as_ref()
+            .map(|m| m.enumerate_wasapi_mics())
+            .unwrap_or_default();
 
         Self {
             kinect_bridge,
@@ -911,6 +1005,7 @@ impl UnifiedSensorBus {
             active: SensorSelection::StandbySimulated,
             kinect_count,
             uvc_cameras,
+            wasapi_mics,
             uvc_frame_buf: vec![0u8; 1280 * 720 * 4],
             latest_rgb_frame: None,
             latest_face_bbox: None,
@@ -1003,6 +1098,24 @@ impl UnifiedSensorBus {
             SensorSelection::KinectV1(_) => {
                 if let Some(kb) = &self.kinect_bridge {
                     if let Ok(raw) = kb.poll_frame() {
+                        if (raw.frame_flags & impression_kinect_ffi::KB_FRAME_HAS_COLOR) != 0 {
+                            if let Ok((w, h)) = kb.copy_color_bgra(&mut self.uvc_frame_buf) {
+                                let byte_len = (w as usize) * (h as usize) * 4;
+                                if byte_len <= self.uvc_frame_buf.len() {
+                                    let slice = &self.uvc_frame_buf[..byte_len];
+                                    self.latest_rgb_frame = Some((w, h, slice.to_vec()));
+                                    if let Some(ref mb) = self.media_bridge {
+                                        if let Ok(analysis) = mb.analyze_bgra(slice, w, h) {
+                                            self.latest_face_bbox = if analysis.face_detected != 0 {
+                                                Some(analysis.face_bbox)
+                                            } else {
+                                                None
+                                            };
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         return CanonicalSensorFrame::from_kinect_v3(&raw);
                     }
                 }
